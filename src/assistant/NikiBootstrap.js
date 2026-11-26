@@ -1,0 +1,124 @@
+/**
+ * NikiBootstrap: Composition root wiring repositories, domain services,
+ * GeminiClient, NikiOrchestrator, and NikiScheduler for Niki Personal Assistant.
+ */
+
+const path = require('node:path');
+const { normalizePhone } = require('./utils/ownerGate');
+
+const CourseRepository = require('./repositories/CourseRepository');
+const TaskRepository = require('./repositories/TaskRepository');
+const NoteRepository = require('./repositories/NoteRepository');
+const AttendanceRepository = require('./repositories/AttendanceRepository');
+const MaterialRepository = require('./repositories/MaterialRepository');
+const ReminderRepository = require('./repositories/ReminderRepository');
+const PendingActionRepository = require('./repositories/PendingActionRepository');
+const ChatHistoryRepository = require('./repositories/ChatHistoryRepository');
+const MemoryRepository = require('./repositories/MemoryRepository');
+const ExpenseRepository = require('./repositories/ExpenseRepository');
+
+const CourseService = require('./services/CourseService');
+const TaskService = require('./services/TaskService');
+const NoteService = require('./services/NoteService');
+const AttendanceService = require('./services/AttendanceService');
+const MaterialVaultService = require('./services/MaterialVaultService');
+const ReminderService = require('./services/ReminderService');
+const MemoryService = require('./services/MemoryService');
+const ExpenseService = require('./services/ExpenseService');
+const WeatherService = require('./services/WeatherService');
+
+const GeminiClient = require('./ai/GeminiClient');
+const NikiOrchestrator = require('./NikiOrchestrator');
+const NikiScheduler = require('./scheduler/NikiScheduler');
+
+function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
+    const storageDir = env.STORAGE_DIR || path.resolve(process.cwd(), 'storage', 'materials');
+    const portalUrl = env.PORTAL_ABSEN_URL || 'https://sipt2.ubpkarawang.ac.id/apps';
+    const rawOwner = env.OWNER_JID || env.ASSISTANT_OWNER_JID || '';
+    const ownerDigits = normalizePhone(rawOwner);
+    const ownerJid = ownerDigits ? `${ownerDigits}@s.whatsapp.net` : null;
+
+    const courseRepo = new CourseRepository(dbPool);
+    const taskRepo = new TaskRepository(dbPool);
+    const noteRepo = new NoteRepository(dbPool);
+    const attendanceRepo = new AttendanceRepository(dbPool);
+    const materialRepo = new MaterialRepository(dbPool);
+    const reminderRepo = new ReminderRepository(dbPool);
+    const pendingRepo = new PendingActionRepository(dbPool);
+    const historyRepo = new ChatHistoryRepository(dbPool);
+    const memoryRepo = new MemoryRepository(dbPool);
+    const expenseRepo = new ExpenseRepository(dbPool);
+
+    memoryRepo.ensureTable().catch(() => {});
+    expenseRepo.ensureTable().catch(() => {});
+
+    const courseService = new CourseService(courseRepo);
+    const taskService = new TaskService(taskRepo, reminderRepo);
+    const noteService = new NoteService(noteRepo);
+    const attendanceService = new AttendanceService(attendanceRepo, portalUrl);
+    const materialVaultService = new MaterialVaultService(materialRepo, storageDir);
+    const reminderService = new ReminderService(reminderRepo);
+    const memoryService = new MemoryService(memoryRepo);
+    const expenseService = new ExpenseService(expenseRepo);
+
+    const geminiClient = overrides.geminiClient || new GeminiClient({
+        apiKey: env.GEMINI_API_KEY || env.GOOGLE_API_KEY
+    });
+
+    const weatherService = overrides.weatherService || new WeatherService({
+        geminiClient,
+        city: env.WEATHER_CITY,
+        latitude: env.WEATHER_LAT,
+        longitude: env.WEATHER_LON
+    });
+
+    const orchestrator = new NikiOrchestrator({
+        geminiClient,
+        pendingRepo,
+        historyRepo,
+        courseService,
+        taskService,
+        noteService,
+        attendanceService,
+        materialVaultService,
+        reminderService,
+        memoryService,
+        expenseService,
+        weatherService
+    });
+
+    const nikiScheduler = new NikiScheduler({
+        ownerJid,
+        reminderRepo,
+        courseService,
+        taskService,
+        attendanceService,
+        materialVaultService,
+        weatherService
+    });
+
+    const nikiAssistant = {
+        async handleIncoming(sock, msg, ctx = {}) {
+            const chatJid = ctx.chatJid || msg?.key?.remoteJid;
+            return orchestrator.handleUserTurn({
+                chatJid,
+                text: ctx.text || '',
+                quotedStanzaId: ctx.quotedStanzaId || null,
+                quotedText: ctx.quotedText || null,
+                isForwarded: Boolean(ctx.isForwarded),
+                media: ctx.media || null,
+                waMessageId: msg?.key?.id || null
+            });
+        }
+    };
+
+    return {
+        nikiAssistant,
+        nikiScheduler,
+        orchestrator
+    };
+}
+
+module.exports = {
+    createNikiAssistant
+};

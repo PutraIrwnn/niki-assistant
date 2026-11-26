@@ -1,0 +1,890 @@
+/**
+ * NikiOrchestrator: Central brain for Niki Personal Assistant.
+ * Coordinates @google/genai tool calling, 2-phase confirmation gates (pending_actions),
+ * swipe-reply reminder context, multimodal material handling, and chat history.
+ */
+
+const { createPartFromFunctionResponse } = require('@google/genai');
+const defaultTimeUtil = require('./utils/time');
+const { getGeminiTools } = require('./ai/nikiTools');
+
+const { readWebpageSummary } = require('./utils/webReader');
+const { performWebSearch } = require('./utils/webSearch');
+
+const AFFIRMATIVE_RE = /^(ya|iya|gas|lanjut|oke|ok|bener|setuju|hapus aja|ubah aja)\b/i;
+const AFFIRMATIVE_NEGATION_RE = /\b(gak\s+jadi|ga\s+jadi|nggak\s+jadi|enggak\s+jadi|tidak\s+jadi|batal|cancel|jangan)\b/i;
+const SUMMARY_INTENT_RE = /(rangkum|ringkas|baca|isi|jelasin|summarize|summary)/i;
+const FOLLOWUP_MEDIA_RE = /(file|pdf|dokumen|surat|gambar|foto|screenshot|\bss\b|lampiran|materi|isi|rangkum|ringkas|baca|jelasin|jelaskan|pelajari|diskusi|maksud|artinya|apaan|apa\s+itu|apa\s+tuh|itu\s+apa|ini\s+apa|tadi|barusan|di\s+atas|simpan|simpen|vault|catat|deadline)/i;
+const EXPLICIT_MEDIA_REF_RE = /\b(file|pdf|dokumen|surat|lampiran|gambar|foto|screenshot)\b/i;
+const DAY_NAMES_ID = ['', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Minggu'];
+const RECENT_MEDIA_TTL_MS = 15 * 60 * 1000;
+const RECENT_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
+
+function deriveDaypartFromTimeStr(timeStr) {
+    const hour = Number(String(timeStr || '').split(':')[0]);
+    if (!Number.isFinite(hour)) return 'siang';
+    if (hour >= 4 && hour < 11) return 'pagi';
+    if (hour >= 11 && hour < 15) return 'siang';
+    if (hour >= 15 && hour < 18) return 'sore';
+    return 'malam';
+}
+
+function escapeRegex(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesCourseTerm(lowerText, term) {
+    if (!term) return false;
+    const clean = String(term).trim().toLowerCase();
+    if (!clean) return false;
+    if (clean.length <= 3) {
+        return new RegExp(`\\b${escapeRegex(clean)}\\b`, 'i').test(lowerText);
+    }
+    return lowerText.includes(clean);
+}
+
+function normalizeToolResponse(toolOutput) {
+    if (toolOutput && typeof toolOutput === 'object' && !Array.isArray(toolOutput) && !Buffer.isBuffer(toolOutput)) {
+        return toolOutput;
+    }
+    if (Array.isArray(toolOutput)) {
+        return { result: toolOutput };
+    }
+    return {
+        result: toolOutput ?? null,
+        ok: toolOutput !== null && toolOutput !== undefined
+    };
+}
+
+function pickDefined(obj, keys) {
+    const out = {};
+    for (const k of keys) {
+        if (obj[k] !== undefined) {
+            out[k] = obj[k];
+        }
+    }
+    return out;
+}
+
+class NikiOrchestrator {
+    /**
+     * @param {Object} deps
+     */
+    constructor({
+        geminiClient,
+        pendingRepo,
+        historyRepo,
+        courseService,
+        taskService,
+        noteService,
+        attendanceService,
+        materialVaultService,
+        reminderService = null,
+        memoryService = null,
+        expenseService = null,
+        weatherService = null,
+        timeUtil = defaultTimeUtil,
+        maxToolRounds = 5,
+        historyLimit = 12,
+        pendingTtlMinutes = 5
+    } = {}) {
+        this.geminiClient = geminiClient;
+        this.pendingRepo = pendingRepo;
+        this.historyRepo = historyRepo;
+        this.courseService = courseService;
+        this.taskService = taskService;
+        this.noteService = noteService;
+        this.attendanceService = attendanceService;
+        this.materialVaultService = materialVaultService;
+        this.reminderService = reminderService;
+        this.memoryService = memoryService;
+        this.expenseService = expenseService;
+        this.weatherService = weatherService;
+        this.timeUtil = timeUtil;
+        this.maxToolRounds = maxToolRounds;
+        this.historyLimit = historyLimit;
+        this.pendingTtlMinutes = pendingTtlMinutes;
+        this.webReader = (arguments[0] && arguments[0].webReader) || readWebpageSummary;
+        this.webSearcher = (arguments[0] && arguments[0].webSearcher) || performWebSearch;
+        this.recentMediaByChat = new Map();
+    }
+
+    _rememberRecentMedia(chatJid, media) {
+        if (!chatJid || !media || !Buffer.isBuffer(media.buffer)) return;
+        const mime = String(media.mimeType || media.mimetype || '').split(';')[0].trim().toLowerCase();
+        if ((mime === 'application/pdf' || mime.startsWith('image/')) && media.buffer.length <= RECENT_MEDIA_MAX_BYTES) {
+            this.recentMediaByChat.set(chatJid, { media, savedAt: Date.now() });
+        }
+    }
+
+    _getRecentMedia(chatJid) {
+        const entry = this.recentMediaByChat.get(chatJid);
+        if (!entry) return null;
+        if (Date.now() - entry.savedAt > RECENT_MEDIA_TTL_MS) {
+            this.recentMediaByChat.delete(chatJid);
+            return null;
+        }
+        return entry;
+    }
+
+    _shouldReuseRecentMedia(userText, quotedText) {
+        if (!userText) return false;
+        if (quotedText && !EXPLICIT_MEDIA_REF_RE.test(userText)) return false;
+        return FOLLOWUP_MEDIA_RE.test(userText);
+    }
+
+    /**
+     * Handles a single incoming user turn from WhatsApp
+     * @param {Object} input
+     * @param {string} input.chatJid
+     * @param {string} [input.text]
+     * @param {string} [input.quotedStanzaId]
+     * @param {Object} [input.media] - { buffer, mimeType|mimetype, fileName|filename|originalFilename }
+     * @param {string} [input.waMessageId]
+     * @returns {Promise<{ text: string, attachments?: Array<{ buffer: Buffer, fileName: string, mimetype: string }> }>}
+     */
+    async handleUserTurn({ chatJid, text = '', quotedStanzaId = null, quotedText = null, isForwarded = false, media = null, waMessageId = null } = {}) {
+        const now = this.timeUtil.getNowWib();
+        const userText = typeof text === 'string' ? text.trim() : '';
+
+        // 1. Check 2-phase confirmation gate first
+        const activePending = this.pendingRepo && typeof this.pendingRepo.findActive === 'function'
+            ? await this.pendingRepo.findActive(chatJid, now)
+            : null;
+
+        if (activePending) {
+            if (AFFIRMATIVE_RE.test(userText) && !AFFIRMATIVE_NEGATION_RE.test(userText)) {
+                await this._appendHistory(chatJid, 'user', userText || '[konfirmasi]', waMessageId);
+                let resultText;
+                try {
+                    resultText = await this._executeConfirmedAction(activePending);
+                    await this.pendingRepo.resolve(activePending.id, 'confirmed');
+                } catch (err) {
+                    await this.pendingRepo.resolve(activePending.id, 'cancelled');
+                    resultText = `Waduh, aksinya gagal dijalankan (${err.message || 'terjadi kesalahan'}). Aksi pending dibatalkan ya.`;
+                }
+                await this._appendHistory(chatJid, 'model', resultText);
+                return { text: resultText };
+            }
+            await this.pendingRepo.resolve(activePending.id, 'cancelled');
+        }
+
+        // 2. Handle non-AI-readable media (e.g. .pptx, .docx) directly without sending binary to Gemini
+        if (media && Buffer.isBuffer(media.buffer)) {
+            const mimeType = media.mimeType || media.mimetype || 'application/octet-stream';
+            const cleanMime = String(mimeType).split(';')[0].trim().toLowerCase();
+            const isAudio = cleanMime.startsWith('audio/');
+            const canRead = isAudio || (this.materialVaultService?.canAiRead
+                ? this.materialVaultService.canAiRead(mimeType)
+                : (cleanMime === 'application/pdf' || cleanMime.startsWith('image/')));
+
+            if (!canRead) {
+                const fileName = media.fileName || media.filename || media.originalFilename || 'dokumen.bin';
+                await this._appendHistory(chatJid, 'user', userText || `[Kirim file: ${fileName}]`, waMessageId);
+                const replyText = await this._handleUnsupportedMedia({ media, fileName, mimeType, userText });
+                await this._appendHistory(chatJid, 'model', replyText);
+                return { text: replyText };
+            }
+        }
+
+        // 3. Load recent history & build prompt context
+        const recentHistory = this.historyRepo && typeof this.historyRepo.listRecent === 'function'
+            ? await this.historyRepo.listRecent(chatJid, this.historyLimit)
+            : [];
+
+        const contextSnapshot = await this._buildContextSnapshot({ now, quotedStanzaId });
+        const systemInstruction = this._buildSystemInstruction(contextSnapshot);
+
+        const contents = recentHistory.map(m => {
+            const rawText = String(m.message || '');
+            let msgText = rawText;
+            if (m.created_at && typeof this.timeUtil?.formatTimeWib === 'function') {
+                const msgDate = m.created_at instanceof Date ? m.created_at : new Date(m.created_at);
+                if (!Number.isNaN(msgDate.getTime())) {
+                    const msgTime = this.timeUtil.formatTimeWib(msgDate);
+                    msgText = `[${msgTime} WIB] ${rawText}`;
+                }
+            }
+            return {
+                role: m.role === 'model' ? 'model' : 'user',
+                parts: [{ text: msgText }]
+            };
+        });
+
+        let uploadedFile = null;
+        let reusedRecentMedia = false;
+        if (media && Buffer.isBuffer(media.buffer)) {
+            this._rememberRecentMedia(chatJid, media);
+        } else if (this._shouldReuseRecentMedia(userText, quotedText)) {
+            const recent = this._getRecentMedia(chatJid);
+            if (recent) {
+                media = recent.media;
+                reusedRecentMedia = true;
+            }
+        }
+
+        const currentParts = [];
+
+        if (media && Buffer.isBuffer(media.buffer)) {
+            const mimeType = media.mimeType || media.mimetype || 'application/octet-stream';
+            const fileName = media.fileName || media.filename || media.originalFilename || 'attachment';
+            if (typeof this.geminiClient?.prepareMediaPart === 'function') {
+                const prepared = await this.geminiClient.prepareMediaPart(media.buffer, mimeType, fileName);
+                currentParts.push(prepared.part);
+                uploadedFile = prepared.uploadedFile;
+            } else {
+                currentParts.push({
+                    inlineData: {
+                        data: media.buffer.toString('base64'),
+                        mimeType: String(mimeType).split(';')[0].trim().toLowerCase()
+                    }
+                });
+            }
+        }
+
+        const isAudioInput = Boolean(
+            media && Buffer.isBuffer(media.buffer) &&
+            String(media.mimeType || media.mimetype || '').trim().toLowerCase().startsWith('audio/')
+        );
+        const promptText = userText || (media
+            ? (isAudioInput
+                ? 'User mengirim voice note / pesan suara. Dengarkan dengan teliti, pahami maksud/perintahnya, dan langsung jalankan tool yang sesuai atau jawab dengan lembut.'
+                : `User mengirim file ${media.fileName || media.filename || 'lampiran'}.`)
+            : '');
+        const contextLines = [
+            `[Waktu sekarang: ${contextSnapshot.dayName}, ${contextSnapshot.todayStr} pukul ${contextSnapshot.timeStr} WIB (${contextSnapshot.daypart})]`
+        ];
+        if (contextSnapshot.quotedReminder) {
+            contextLines.push(`[Quoted Reminder Context: ${JSON.stringify(contextSnapshot.quotedReminder)}]`);
+        }
+        if (quotedText) {
+            contextLines.push(`[Pesan yang di-reply user: ${JSON.stringify(quotedText)}]`);
+        }
+        if (isForwarded) {
+            contextLines.push('[Info pesan: Pesan ini merupakan terusan (forward) dari orang lain.]');
+        }
+        if (reusedRecentMedia && media) {
+            contextLines.push(`[Konteks lampiran terbaru yang baru dikirim user: ${media.fileName || media.filename || 'lampiran'}]`);
+        }
+        const contextPrefix = contextLines.length ? `${contextLines.join('\n')}\n` : '';
+        currentParts.push({ text: `${contextPrefix}${promptText}` });
+
+        contents.push({ role: 'user', parts: currentParts });
+        await this._appendHistory(chatJid, 'user', promptText, waMessageId);
+
+        // 4. Tool-calling loop (bounded by maxToolRounds)
+        const attachments = [];
+        let finalText = '';
+
+        try {
+            const tools = getGeminiTools();
+            for (let round = 0; round < this.maxToolRounds; round++) {
+                const turn = await this.geminiClient.generateTurn({
+                    systemInstruction,
+                    contents,
+                    tools
+                });
+
+                const functionCalls = Array.isArray(turn.functionCalls) ? turn.functionCalls : [];
+                if (functionCalls.length === 0) {
+                    finalText = (turn.text || '').trim() || 'Oke, beres!';
+                    break;
+                }
+
+                const modelContent = turn.rawContent || {
+                    role: 'model',
+                    parts: functionCalls.map(fc => ({
+                        functionCall: { name: fc.name, args: fc.args || {} }
+                    }))
+                };
+                contents.push(modelContent);
+
+                const responseParts = [];
+                for (const fc of functionCalls) {
+                    let toolOutput;
+                    try {
+                        toolOutput = await this._executeToolCall(fc, { chatJid, media, attachments, now });
+                    } catch (err) {
+                        toolOutput = { error: err.message || 'Tool execution failed' };
+                    }
+                    responseParts.push(
+                        createPartFromFunctionResponse(
+                            fc.id ?? undefined,
+                            fc.name,
+                            normalizeToolResponse(toolOutput)
+                        )
+                    );
+                }
+
+                contents.push({ role: 'user', parts: responseParts });
+
+                if (round === this.maxToolRounds - 1) {
+                    finalText = 'Waduh, prosesnya kepanjangan nih. Coba ulangi dengan permintaan yang lebih spesifik ya!';
+                }
+            }
+        } finally {
+            if (uploadedFile && typeof this.geminiClient?.cleanupUploadedFile === 'function') {
+                await this.geminiClient.cleanupUploadedFile(uploadedFile);
+            }
+        }
+
+        await this._appendHistory(chatJid, 'model', finalText);
+        return attachments.length > 0 ? { text: finalText, attachments } : { text: finalText };
+    }
+
+    async _appendHistory(chatJid, role, message, waMessageId = null) {
+        if (!this.historyRepo || typeof this.historyRepo.append !== 'function') return;
+        await this.historyRepo.append({
+            chat_jid: chatJid,
+            role,
+            message: String(message || ''),
+            wa_message_id: waMessageId
+        });
+    }
+
+    async _handleUnsupportedMedia({ media, fileName, mimeType, userText }) {
+        let matchedCourse = null;
+        if (this.courseService?.courseRepo?.listCourses && userText) {
+            const courses = await this.courseService.courseRepo.listCourses();
+            const lower = userText.toLowerCase();
+            matchedCourse = courses.find(c =>
+                matchesCourseTerm(lower, c.name) ||
+                matchesCourseTerm(lower, c.alias)
+            ) || null;
+        }
+
+        let saved = null;
+        if (this.materialVaultService && typeof this.materialVaultService.saveMaterial === 'function') {
+            saved = await this.materialVaultService.saveMaterial({
+                buffer: media.buffer,
+                originalFilename: fileName,
+                mimeType,
+                courseId: matchedCourse ? matchedCourse.id : null,
+                courseSlug: matchedCourse ? (matchedCourse.alias || matchedCourse.name) : 'general'
+            });
+        }
+
+        const savedInfo = saved ? `file ${fileName} (ID ${saved.id})` : `file ${fileName}`;
+        if (SUMMARY_INTENT_RE.test(userText)) {
+            return `Maaf ya, untuk sementara aku cuma bisa baca file PDF dan gambar aja buat dirangkum. Tapi ${savedInfo} udah aku simpen aman kok biar bisa aku kirim ulang kapan aja pas kamu butuh.${matchedCourse ? '' : ' Ini buat mata kuliah apa ya?'}`;
+        }
+
+        return `Oke, ${savedInfo} udah aku simpen ya biar nanti gampang dicari lagi.${matchedCourse ? ` Aku taruh di folder ${matchedCourse.name}.` : ' Ini untuk mata kuliah apa ya?'}`;
+    }
+
+    async _buildContextSnapshot({ now, quotedStanzaId }) {
+        const todayStr = this.timeUtil.formatDateWib(now);
+        const timeStr = this.timeUtil.formatTimeWib(now);
+        const dayNum = this.timeUtil.getDayOfWeekWib(now);
+        const dayName = DAY_NAMES_ID[dayNum] || '';
+        const daypart = typeof this.timeUtil?.getDaypartWib === 'function'
+            ? this.timeUtil.getDaypartWib(now)
+            : deriveDaypartFromTimeStr(timeStr);
+        const weekCalendar = typeof this.timeUtil?.buildWeekCalendarWib === 'function'
+            ? this.timeUtil.buildWeekCalendarWib(now)
+            : null;
+
+        const [todaySchedule, upcomingTasks, upcomingReminders, memories, quotedReminder] = await Promise.all([
+            this.courseService?.getEffectiveScheduleForDate
+                ? this.courseService.getEffectiveScheduleForDate(todayStr).catch(() => [])
+                : Promise.resolve([]),
+            this.taskService?.getUpcomingTasks
+                ? this.taskService.getUpcomingTasks(7).catch(() => [])
+                : Promise.resolve([]),
+            this.reminderService?.listUpcomingPending
+                ? this.reminderService.listUpcomingPending(now, 20).catch(() => [])
+                : Promise.resolve([]),
+            this.memoryService?.getPromptSummary
+                ? this.memoryService.getPromptSummary(30).catch(() => [])
+                : Promise.resolve([]),
+            quotedStanzaId && this.reminderService?.findByWaMessageId
+                ? this.reminderService.findByWaMessageId(quotedStanzaId).catch(() => null)
+                : Promise.resolve(null)
+        ]);
+
+        return {
+            todayStr,
+            timeStr,
+            dayName,
+            daypart,
+            weekCalendar,
+            todaySchedule,
+            upcomingTasks,
+            upcomingReminders,
+            memories,
+            quotedReminder
+        };
+    }
+
+    _buildSystemInstruction(ctx) {
+        return [
+            'Kamu Niki, asisten pribadi cewek yang soft-spoken, lembut, perhatian, hangat, dan akrab sama user di WhatsApp. Gaya ngobrolmu natural kayak asisten pribadi beneran yang nemenin keseharian kuliahnya — halus tapi gak kaku, ramah tapi gak lebay.',
+            `Waktu sekarang (WIB): ${ctx.dayName}, ${ctx.todayStr} pukul ${ctx.timeStr} WIB (${ctx.daypart}).`,
+            ctx.weekCalendar?.thisWeekLine ? `Kalender minggu ini (Senin-Minggu WIB): ${ctx.weekCalendar.thisWeekLine}` : '',
+            ctx.weekCalendar?.nextWeekLine ? `Kalender minggu depan (Senin-Minggu WIB): ${ctx.weekCalendar.nextWeekLine}` : '',
+            `Memori jangka panjang tentang user: ${JSON.stringify(ctx.memories || [])}`,
+            `Jadwal kuliah hari ini: ${JSON.stringify(ctx.todaySchedule || [])}`,
+            `Tugas aktif 7 hari ke depan: ${JSON.stringify(ctx.upcomingTasks || [])}`,
+            `Pengingat/agenda aktif mendatang: ${JSON.stringify(ctx.upcomingReminders || [])}`,
+            ctx.quotedReminder ? `User me-reply pesan reminder ini: ${JSON.stringify(ctx.quotedReminder)}` : '',
+            'Aturan penting:',
+            '- Gunakan tools untuk membaca/mengubah data; jangan pernah mengarang jadwal, tugas, catatan, pengingat, pengeluaran, memori, atau isi file.',
+            '- Selalu sesuaikan kesadaran waktu dan sapaanmu dengan waktu sekarang (' + `${ctx.timeStr} WIB - ${ctx.daypart}` + '). DILARANG menyuruh tidur, bilang "selamat malam", atau bilang "malam ini" jika waktu sekarang adalah pagi, siang, atau sore — bahkan saat user menanyakan jadwal besok.',
+            '- Jika user menyebut nama hari atau minggu relatif ("hari Minggu minggu ini", "Kamis minggu ini", "Sabtu besok", "minggu depan hari Selasa", "Senin nanti") atau menanyakan tanggal suatu hari, WAJIB langsung lihat Kalender WIB di atas — JANGAN menyuruh user cek kalender sendiri. Langsung sebutkan tanggal pastinya secara natural (misal "Minggu, 22 November") dan isi tanggal YYYY-MM-DD yang tepat ke parameter tool. Jika hari pada minggu berjalan sudah lewat tapi konteksnya rencana ke depan, gunakan hari tersebut di minggu depan.',
+            '- Saat user minta diingatkan urusan pribadi, agenda keluar, janji, rapat, atau hal di luar tugas kuliah (misal "ingetin gua jam 15.00 mau pergi ke coffee shop"), WAJIB panggil tool `create_reminder` agar benar-benar tersimpan di database dan dikirim otomatis oleh scheduler. Secara default pengingat dipasang 1 jam (60 menit) sebelum jam acara (contoh pergi jam 15:00 -> diingatkan jam 14:00 WIB) dan sebutkan jam pengingat yang terpasang.',
+            '- JANGAN pernah bilang "nanti aku ingetin yaa" tanpa memanggil tool `create_reminder` atau `snooze_reminder` / `create_task`.',
+            '- Jika user bercerita tentang preferensi, kebiasaan, fakta diri, kontak penting, atau minta diingat permanen ("inget ya...", "aku gak suka..."), panggil tool `remember_fact` supaya tersimpan di memori jangka panjang.',
+            '- Jika user menyebut pengeluaran uang ("beli kopi 28rb", "bayar parkir 5000") atau mengirim foto struk belanja, panggil `log_expense`. Jika tanya rekap jajan/pengeluaran, panggil `get_expense_summary`.',
+            '- Jika user bertanya hal terkini atau fakta umum di luar data lokal (berita, beasiswa, harga, info event tanpa URL), panggil `web_search`. Jika user bertanya cuaca, suhu, UV index, atau potensi hujan di Karawang/kota default hari ini, panggil `get_weather`. Jika user mengirim URL tertentu untuk dibaca, panggil `fetch_webpage_info`.',
+            '- User sering meneruskan (forward), meng-quote, atau meng-copy pernyataan/chat dari orang lain (dosen, teman, pengumuman), link web, PDF, atau gambar untuk minta dijelaskan ("ini tuh apa", "maksudnya gimana", "coba dipelajari/didiskusikan"). Bantu baca, jelaskan intinya, maksud pengirimnya, poin penting, serta langkah/deadline yang relevan kalau ada.',
+            '- JANGAN berasumsi file PDF, gambar, atau link yang dikirim user adalah "jadwal matkul" atau "salah kirim" kecuali isinya memang jadwal kuliah atau user sendiri yang meminta input jadwal.',
+            '- Kalau ada URL (http/https) di pesan user dan user minta dipelajari/dijelaskan, panggil tool `fetch_webpage_info` terlebih dulu. Kalau halaman gagal diakses atau kosong (butuh login / JS-only), sampaikan dengan lembut dan tawarkan bantu jelaskan kalau user kirim teks atau screenshot-nya.',
+            '- DILARANG menunda jawaban dengan kalimat seperti "Tunggu sebentar ya", "Coba aku baca dulu", atau "Bentar ya aku cek" — langsung jawab dan jelaskan sekarang juga di balasan ini.',
+            '- Untuk edit/hapus matkul, tugas, catatan, materi, atau ubah jadwal (override), wajib panggil tool `request_*` lalu minta konfirmasi dengan lembut dan ringkas sebelum dijalankan.',
+            '- Ingatkan user secara halus dan perhatian kalau ada jadwal bentrok atau deadline mepet (+/- 2 hari).',
+            'Aturan gaya bahasa WhatsApp (WAJIB dipatuhi):',
+            '- Panggil diri sendiri "aku" dan user "kamu". Pakai nada soft-spoken yang enak dibaca ("iyaa", "boleh banget", "kabari aja ya", "nanti aku bantu ingetin", "kalau sempet sekalian...").',
+            '- DILARANG pakai tanda bintang (*teks* / **teks**), garis bawah (_teks_), atau backtick (`). Tulis teks polos aja seperti chat WA biasa.',
+            '- Jangan pernah pakai daftar bernomor kaku 1-5 buat nanya input atau nulis label "(opsional)" / "(default 3)". Tanya ngalir aja dalam 1-2 kalimat santai (contoh nambah matkul: "Boleh banget, mau nambahin matkul apa nih? Kasih tau nama sama hari dan jamnya aja ya, kalau mau sekalian sama dosen atau ruangannya juga boleh").',
+            '- Hindari kalimat template bot kayak "Wah, siap", "Boleh sebutkan detailnya:", atau "Ditunggu ya detailnya!".'
+        ].filter(Boolean).join('\n');
+    }
+
+    async _createPendingAction(chatJid, actionType, payload, summary) {
+        const now = this.timeUtil.getNowWib();
+        if (this.pendingRepo && typeof this.pendingRepo.findActive === 'function' && typeof this.pendingRepo.resolve === 'function') {
+            const prior = await this.pendingRepo.findActive(chatJid, now);
+            if (prior) {
+                await this.pendingRepo.resolve(prior.id, 'cancelled');
+            }
+        }
+        const expiresAt = this.timeUtil.addMinutes(now, this.pendingTtlMinutes);
+        const created = await this.pendingRepo.create({
+            chat_jid: chatJid,
+            action_type: actionType,
+            payload,
+            summary,
+            expires_at: expiresAt
+        });
+        return {
+            pendingConfirmation: true,
+            pending_id: created.id,
+            action_type: actionType,
+            summary
+        };
+    }
+
+    async _executeConfirmedAction(pending) {
+        const payload = pending.payload || {};
+        switch (pending.action_type) {
+            case 'schedule_override': {
+                await this.courseService.applyConfirmedOverride(payload);
+                return `Iyaa, perubahan jadwalnya udah berhasil aku simpen ya (${pending.summary || ''}).`.trim();
+            }
+            case 'edit_course': {
+                await this.courseService.applyConfirmedCourseEdit(payload);
+                return `Udah berhasil aku ubah ya data matkulnya (${pending.summary || ''}).`.trim();
+            }
+            case 'delete_course': {
+                await this.courseService.applyConfirmedCourseDelete(payload.course_id || payload.courseId || payload.id);
+                return `Udah berhasil dihapus ya: ${pending.summary || 'mata kuliah terkait'}.`;
+            }
+            case 'edit_task': {
+                await this.taskService.applyConfirmedTaskEdit(payload);
+                return `Iyaa, tugasnya udah berhasil aku ubah ya (${pending.summary || ''}).`.trim();
+            }
+            case 'delete_task': {
+                await this.taskService.applyConfirmedTaskDelete(payload.taskId || payload.id);
+                return `Udah berhasil dihapus ya: ${pending.summary || 'tugas terkait'}.`;
+            }
+            case 'edit_note': {
+                await this.noteService.applyConfirmedNoteEdit(payload);
+                return `Udah berhasil aku ubah ya catatannya (${pending.summary || ''}).`.trim();
+            }
+            case 'delete_note': {
+                await this.noteService.applyConfirmedNoteDelete(payload.noteId || payload.id);
+                return `Catatannya udah berhasil dihapus ya: ${pending.summary || 'catatan terkait'}.`;
+            }
+            case 'delete_material': {
+                await this.materialVaultService.applyConfirmedMaterialDelete(payload.materialId || payload.id);
+                return `Filenya udah berhasil aku hapus dari vault ya: ${pending.summary || 'file materi terkait'}.`;
+            }
+            case 'cancel_reminder': {
+                await this.reminderService.cancelReminder(payload.reminderId || payload.id);
+                return `Oke, pengingatnya udah aku batalin ya: ${pending.summary || 'pengingat terkait'}.`;
+            }
+            case 'forget_fact': {
+                await this.memoryService.forgetFact({ id: payload.id || null, key: payload.key || null });
+                return `Siap, fakta itu udah aku hapus dari ingatanku ya (${pending.summary || ''}).`.trim();
+            }
+            case 'delete_expense': {
+                await this.expenseService.deleteExpense(payload.expenseId || payload.id);
+                return `Oke, catatan pengeluarannya udah aku hapus ya (${pending.summary || ''}).`.trim();
+            }
+            default:
+                throw new Error(`Unknown pending action type: ${pending.action_type}`);
+        }
+    }
+
+    async _executeToolCall(fc, { chatJid, media, attachments, now }) {
+        const name = fc.name;
+        const args = fc.args || {};
+
+        switch (name) {
+            // --- READS ---
+            case 'get_schedule': {
+                const dateStr = args.date || this.timeUtil.formatDateWib(now);
+                return { date: dateStr, slots: await this.courseService.getEffectiveScheduleForDate(dateStr) };
+            }
+            case 'list_courses': {
+                const courses = this.courseService?.courseRepo?.listCourses
+                    ? await this.courseService.courseRepo.listCourses()
+                    : [];
+                return { courses };
+            }
+            case 'get_tasks': {
+                return { tasks: await this.taskService.getUpcomingTasks(args.days_ahead || 7) };
+            }
+            case 'search_notes': {
+                if (args.query && String(args.query).trim()) {
+                    return { notes: await this.noteService.searchNotes(args.query) };
+                }
+                return { notes: await this.noteService.listRecentNotes(args.limit || 10) };
+            }
+            case 'get_attendance_logs': {
+                return {
+                    logs: await this.attendanceService.listAttendanceByDateRange(
+                        args.start_date,
+                        args.end_date,
+                        args.course_id ?? null
+                    )
+                };
+            }
+            case 'find_materials': {
+                return {
+                    materials: await this.materialVaultService.findMaterials({
+                        courseId: args.course_id,
+                        query: args.query
+                    })
+                };
+            }
+            case 'list_stale_materials': {
+                return {
+                    materials: await this.materialVaultService.listStaleMaterials(args.older_than_days || 30)
+                };
+            }
+
+            // --- DIRECT CREATES / UPDATES ---
+            case 'add_course': {
+                return await this.courseService.addCourseWithSchedules({
+                    name: args.name,
+                    alias: args.alias ?? null,
+                    sks: args.sks ?? 3,
+                    lecturer: args.lecturer ?? null,
+                    schedules: args.schedules || []
+                });
+            }
+            case 'add_schedule_slot': {
+                return await this.courseService.addScheduleSlot(args.course_query, {
+                    day_of_week: args.day_of_week,
+                    start_time: args.start_time,
+                    end_time: args.end_time,
+                    room: args.room ?? null
+                });
+            }
+            case 'create_task': {
+                const created = await this.taskService.createTask({
+                    course_id: args.course_id ?? null,
+                    title: args.title,
+                    type: args.type || 'individu',
+                    deadline_at: args.deadline_at,
+                    notes: args.notes ?? null
+                });
+                let steps = [];
+                if (Array.isArray(args.steps) && args.steps.length > 0 && this.taskService.addTaskSteps) {
+                    steps = await this.taskService.addTaskSteps(created.id, args.steps);
+                }
+                return { ...created, steps };
+            }
+            case 'add_task_steps': {
+                return { steps: await this.taskService.addTaskSteps(args.task_id, args.steps || []) };
+            }
+            case 'update_task_progress': {
+                return await this.taskService.updateProgress({
+                    taskId: args.task_id,
+                    status: args.status,
+                    progressPct: args.progress_pct,
+                    stepId: args.step_id,
+                    stepDone: args.step_done
+                });
+            }
+            case 'complete_task_or_reminder': {
+                let task = null;
+                if (args.task_id && this.taskService?.markTaskDone) {
+                    task = await this.taskService.markTaskDone(args.task_id);
+                }
+                if (args.reminder_id && this.reminderService?.markReminderDone) {
+                    await this.reminderService.markReminderDone(args.reminder_id);
+                }
+                return { success: true, task, reminder_id: args.reminder_id || null };
+            }
+            case 'snooze_reminder': {
+                if (!this.reminderService?.createSnooze) {
+                    return { error: 'ReminderService tidak tersedia' };
+                }
+                const minutes = args.minutes || 30;
+                const scheduledAt = args.scheduled_at
+                    ? this.timeUtil.parseDateTimeWib(args.scheduled_at)
+                    : this.timeUtil.addMinutes(now, minutes);
+                return await this.reminderService.createSnooze({
+                    reminderId: args.reminder_id ?? null,
+                    taskId: args.task_id ?? null,
+                    scheduledAt,
+                    messagePreview: args.message_preview ?? null
+                });
+            }
+            case 'add_note': {
+                return await this.noteService.addNote({
+                    content: args.content,
+                    courseId: args.course_id ?? null,
+                    tags: args.tags ?? null
+                });
+            }
+            case 'create_reminder': {
+                if (!this.reminderService?.createPersonalReminder) {
+                    return { error: 'ReminderService tidak tersedia' };
+                }
+                return await this.reminderService.createPersonalReminder({
+                    title: args.title,
+                    eventAt: args.event_at ?? null,
+                    remindAt: args.remind_at ?? null,
+                    leadMinutes: args.lead_minutes,
+                    notes: args.notes ?? null
+                });
+            }
+            case 'list_reminders': {
+                if (!this.reminderService?.listUpcomingPending) {
+                    return { reminders: [] };
+                }
+                return { reminders: await this.reminderService.listUpcomingPending(now, 20) };
+            }
+            case 'log_attendance': {
+                return await this.attendanceService.logAttendance({
+                    courseId: args.course_id ?? null,
+                    date: args.date || this.timeUtil.formatDateWib(now),
+                    status: args.status,
+                    note: args.note ?? null
+                });
+            }
+
+            // --- VAULT RESEND & AI-READ ---
+            case 'resend_material': {
+                const mat = await this.materialVaultService.getMaterialForResend(args.material_id);
+                if (!mat) {
+                    return { error: `Materi ID ${args.material_id} tidak ditemukan.` };
+                }
+                attachments.push({
+                    buffer: mat.buffer,
+                    fileName: mat.original_filename || `${mat.title || 'material'}.bin`,
+                    mimetype: mat.mime_type || 'application/octet-stream'
+                });
+                return { success: true, id: mat.id, title: mat.title, original_filename: mat.original_filename };
+            }
+            case 'summarize_material': {
+                let meta = null;
+                if (this.materialVaultService?.materialRepo?.findById) {
+                    meta = await this.materialVaultService.materialRepo.findById(args.material_id);
+                } else if (this.materialVaultService?.findMaterials) {
+                    const list = await this.materialVaultService.findMaterials({});
+                    meta = (list || []).find(m => m.id === args.material_id) || null;
+                }
+
+                let bufOrObj = null;
+                if (this.materialVaultService?.readMaterialBuffer) {
+                    bufOrObj = await this.materialVaultService.readMaterialBuffer(args.material_id);
+                } else if (this.materialVaultService?.getMaterialForResend) {
+                    bufOrObj = await this.materialVaultService.getMaterialForResend(args.material_id);
+                }
+
+                if (!bufOrObj) {
+                    return { error: `Materi ID ${args.material_id} tidak ditemukan.` };
+                }
+
+                const buffer = Buffer.isBuffer(bufOrObj) ? bufOrObj : bufOrObj.buffer;
+                const mimeType = (!Buffer.isBuffer(bufOrObj) && bufOrObj.mime_type)
+                    ? bufOrObj.mime_type
+                    : (meta?.mime_type || 'application/octet-stream');
+
+                const canRead = this.materialVaultService?.canAiRead
+                    ? this.materialVaultService.canAiRead(mimeType)
+                    : (mimeType === 'application/pdf' || /^image\//.test(mimeType));
+
+                if (!canRead) {
+                    return {
+                        supported: false,
+                        message: 'Format file bukan PDF/gambar. Niki cuma bisa baca PDF & gambar buat dirangkum, tapi file ini tetep aman di vault buat dikirim ulang.'
+                    };
+                }
+
+                const summaryRes = await this.geminiClient.summarizeMedia({
+                    buffer,
+                    mimeType,
+                    prompt: args.question || 'Ringkas isi materi kuliah ini secara jelas dan terstruktur.',
+                    displayName: meta?.title || `material_${args.material_id}`
+                });
+                return { supported: true, summary: summaryRes.text };
+            }
+            case 'save_incoming_material': {
+                if (!media || !Buffer.isBuffer(media.buffer)) {
+                    return { error: 'Tidak ada file lampiran pada pesan ini.' };
+                }
+                const saved = await this.materialVaultService.saveMaterial({
+                    buffer: media.buffer,
+                    originalFilename: media.fileName || media.filename || media.originalFilename || 'material.bin',
+                    mimeType: media.mimeType || media.mimetype || 'application/octet-stream',
+                    courseId: args.course_id ?? null,
+                    courseSlug: args.course_slug ?? null,
+                    title: args.title ?? null
+                });
+                return { saved };
+            }
+
+            // --- CONFIRMATION-GATED REQUEST_* TOOLS ---
+            case 'request_schedule_override': {
+                const preview = await this.courseService.requestScheduleOverride({
+                    courseQuery: args.course_query,
+                    override_date: args.override_date,
+                    type: args.type,
+                    new_start_time: args.new_start_time,
+                    new_end_time: args.new_end_time,
+                    new_room: args.new_room,
+                    note: args.note,
+                    schedule_id: args.schedule_id
+                });
+                const courseName = preview.course?.name || args.course_query;
+                const conflictInfo = preview.conflicts?.length
+                    ? ` (PERINGATAN bentrok dengan ${preview.conflicts.map(c => c.name || c.course_name).join(', ')})`
+                    : '';
+                const summary = `Override jadwal ${courseName} pada ${args.override_date} (${args.type})${conflictInfo}`;
+                return {
+                    ...(await this._createPendingAction(chatJid, 'schedule_override', preview.payload, summary)),
+                    conflicts: preview.conflicts || []
+                };
+            }
+            case 'request_edit_course': {
+                const payload = {
+                    course_id: args.course_id,
+                    ...pickDefined(args, ['name', 'alias', 'sks', 'lecturer', 'active'])
+                };
+                const summary = args.reason || `Edit mata kuliah ID ${args.course_id}`;
+                return await this._createPendingAction(chatJid, 'edit_course', payload, summary);
+            }
+            case 'request_delete_course': {
+                const payload = { course_id: args.course_id };
+                const summary = args.reason || `Hapus mata kuliah ID ${args.course_id}`;
+                return await this._createPendingAction(chatJid, 'delete_course', payload, summary);
+            }
+            case 'request_edit_task': {
+                const updates = pickDefined(args, ['title', 'type', 'deadline_at', 'status', 'progress_pct', 'notes', 'course_id']);
+                const payload = { taskId: args.task_id, updates };
+                const summary = args.reason || `Edit tugas ID ${args.task_id}`;
+                return await this._createPendingAction(chatJid, 'edit_task', payload, summary);
+            }
+            case 'request_delete_task': {
+                const payload = { taskId: args.task_id };
+                const summary = args.reason || `Hapus tugas ID ${args.task_id}`;
+                return await this._createPendingAction(chatJid, 'delete_task', payload, summary);
+            }
+            case 'request_edit_note': {
+                const updates = pickDefined(args, ['content', 'course_id', 'tags']);
+                const payload = { noteId: args.note_id, updates };
+                const summary = args.reason || `Edit catatan ID ${args.note_id}`;
+                return await this._createPendingAction(chatJid, 'edit_note', payload, summary);
+            }
+            case 'request_delete_note': {
+                const payload = { noteId: args.note_id };
+                const summary = args.reason || `Hapus catatan ID ${args.note_id}`;
+                return await this._createPendingAction(chatJid, 'delete_note', payload, summary);
+            }
+            case 'request_delete_material': {
+                const payload = { materialId: args.material_id };
+                const summary = args.reason || `Hapus file materi ID ${args.material_id}`;
+                return await this._createPendingAction(chatJid, 'delete_material', payload, summary);
+            }
+            case 'request_cancel_reminder': {
+                const payload = { reminderId: args.reminder_id };
+                const summary = args.reason || `Batalkan pengingat ID ${args.reminder_id}`;
+                return await this._createPendingAction(chatJid, 'cancel_reminder', payload, summary);
+            }
+            case 'remember_fact': {
+                if (!this.memoryService?.rememberFact) {
+                    return { error: 'MemoryService tidak tersedia' };
+                }
+                return await this.memoryService.rememberFact({
+                    key: args.key,
+                    category: args.category || 'umum',
+                    value: args.value
+                });
+            }
+            case 'list_memories': {
+                if (!this.memoryService?.listFacts) {
+                    return { memories: [] };
+                }
+                return { memories: await this.memoryService.listFacts({ query: args.query || '' }) };
+            }
+            case 'request_forget_fact': {
+                const payload = { id: args.id ?? null, key: args.key ?? null };
+                const label = args.key || `ID ${args.id}`;
+                const summary = args.reason || `Hapus memori ${label}`;
+                return await this._createPendingAction(chatJid, 'forget_fact', payload, summary);
+            }
+            case 'log_expense': {
+                if (!this.expenseService?.logExpense) {
+                    return { error: 'ExpenseService tidak tersedia' };
+                }
+                const mediaMime = String(media?.mimeType || media?.mimetype || '').toLowerCase();
+                return await this.expenseService.logExpense({
+                    amount: args.amount,
+                    category: args.category || 'lainnya',
+                    description: args.description,
+                    spent_at: args.spent_at ?? null,
+                    source: mediaMime.startsWith('image/') ? 'receipt' : 'chat'
+                });
+            }
+            case 'get_expense_summary': {
+                if (!this.expenseService?.getSummary) {
+                    return { error: 'ExpenseService tidak tersedia' };
+                }
+                return await this.expenseService.getSummary({
+                    period: args.period || 'month',
+                    start_date: args.start_date ?? null,
+                    end_date: args.end_date ?? null,
+                    category: args.category ?? null
+                });
+            }
+            case 'get_weather': {
+                if (this.weatherService && typeof this.weatherService.getForecast === 'function') {
+                    return await this.weatherService.getForecast(this.timeUtil.getNowWib());
+                }
+                return await this.webSearcher('prakiraan cuaca Karawang hari ini', {
+                    geminiClient: this.geminiClient
+                });
+            }
+            case 'request_delete_expense': {
+                const payload = { expenseId: args.expense_id };
+                const summary = args.reason || `Hapus catatan pengeluaran ID ${args.expense_id}`;
+                return await this._createPendingAction(chatJid, 'delete_expense', payload, summary);
+            }
+            case 'fetch_webpage_info': {
+                return await this.webReader(args.url);
+            }
+            case 'web_search': {
+                return await this.webSearcher(args.query, { geminiClient: this.geminiClient });
+            }
+            default:
+                throw new Error(`Unknown tool: ${name}`);
+        }
+    }
+}
+
+module.exports = NikiOrchestrator;

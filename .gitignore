@@ -1,0 +1,40 @@
+# Dependencies
+node_modules/
+
+# Gemini Agent config (bukan source code bot)
+.agent/
+
+# Environment variables (SENSITIF — jangan push!)
+.env
+.env.local
+.env.keys
+
+# Auth credentials WhatsApp (SENSITIF)
+auth_info_baileys/
+
+# Logs
+*.log
+logs/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.vscode/
+.idea/
+
+# Temporary
+tmp/
+temp/
+.superpowers/
+
+# Assistant Material Vault
+storage/
+
+# Context & Sprint Reports
+CONTEXT.md
+PROJECT_CONTEXT.md
+sprint_*_report.md
+
