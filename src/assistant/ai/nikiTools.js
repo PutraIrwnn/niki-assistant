@@ -26,11 +26,13 @@ const TOOL_DECLARATIONS = [
     },
     {
         name: 'get_tasks',
-        description: 'Ambil daftar tugas/deadline yang belum selesai dalam N hari ke depan.',
+        description: 'Ambil daftar tugas/deadline. Gunakan include_all_open=true untuk melihat semua tugas aktif tanpa batas hari.',
         parametersJsonSchema: {
             type: 'object',
             properties: {
-                days_ahead: { type: 'integer', description: 'Jumlah hari ke depan (default 7).' }
+                days_ahead: { type: 'integer', description: 'Jumlah hari ke depan (default 7).' },
+                include_all_open: { type: 'boolean', description: 'True untuk ambil semua tugas yang belum selesai.' },
+                include_completed: { type: 'boolean', description: 'True untuk sertakan tugas yang sudah selesai.' }
             }
         }
     },
@@ -181,26 +183,27 @@ const TOOL_DECLARATIONS = [
     },
     {
         name: 'update_task_progress',
-        description: 'Update progress tugas (persentase, status, atau centang sub-langkah).',
+        description: 'Update progress tugas secara langsung (persentase, status selesai/dikerjain/belum, atau centang sub-langkah). Boleh pakai task_id atau task_query (judul/matkul). Jangan pakai request_edit_task hanya untuk menandai tugas selesai.',
         parametersJsonSchema: {
             type: 'object',
             properties: {
-                task_id: { type: 'integer' },
+                task_id: { type: 'integer', description: 'ID tugas jika sudah diketahui.' },
+                task_query: { type: 'string', description: 'Kata kunci judul tugas atau nama matkul jika task_id tidak diketahui.' },
                 status: { type: 'string', enum: ['belum', 'dikerjain', 'selesai'] },
                 progress_pct: { type: 'integer' },
                 step_id: { type: 'integer' },
                 step_done: { type: 'boolean' }
-            },
-            required: ['task_id']
+            }
         }
     },
     {
         name: 'complete_task_or_reminder',
-        description: 'Tandai tugas dan/atau reminder selesai (sering dipakai saat swipe-reply reminder).',
+        description: 'Tandai tugas dan/atau reminder selesai secara langsung (status=selesai, progress 100%, batalkan pengingatnya). Bisa pakai task_id atau task_query (judul tugas/nama matkul).',
         parametersJsonSchema: {
             type: 'object',
             properties: {
                 task_id: { type: 'integer', description: 'ID tugas jika ada.' },
+                task_query: { type: 'string', description: 'Kata kunci judul tugas atau nama matkul jika task_id belum diketahui.' },
                 reminder_id: { type: 'integer', description: 'ID reminder jika ada.' }
             }
         }
@@ -537,20 +540,152 @@ const TOOL_DECLARATIONS = [
     },
     {
         name: 'get_weather',
-        description: 'Ambil prakiraan cuaca real-time hari ini (suhu, kondisi langit, UV index, dan prediksi peluang/jam hujan) untuk Karawang atau lokasi default user.',
+        description: 'Ambil prakiraan cuaca real-time hari ini (suhu, kondisi langit, UV index, dan prediksi peluang/jam hujan) untuk kota mana pun di parameter city (misal Semarang, Bandung, Jakarta) atau Karawang bila city dikosongkan.',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                city: { type: 'string', description: 'Nama kota (opsional, misal "Semarang", "Bandung"). Kosongkan untuk kota default Karawang.' }
+            }
+        }
+    },
+
+    // --- HERMES-STYLE SELF-LEARNING SKILLS & SELF-UPGRADE ---
+    {
+        name: 'list_skills',
+        description: 'Lihat daftar skill dinamis yang sudah pernah dipelajari Niki beserta ringkasan dan nama tool-nya.',
         parametersJsonSchema: {
             type: 'object',
             properties: {}
         }
+    },
+    {
+        name: 'read_skill',
+        description: 'Baca isi lengkap SKILL.md dan kode handler.js dari suatu skill dinamis sebelum dipakai atau diperbaiki.',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                slug: { type: 'string', description: 'Slug skill, misal "cek_gempa_bmkg".' }
+            },
+            required: ['slug']
+        }
+    },
+    {
+        name: 'upsert_skill',
+        description: 'Simpan atau perbarui skill dinamis baru ke storage/skills/ (otomatis ter-hot-load jadi tool `skill_<slug>` tanpa restart). Untuk handler_code, wajib ekspor `module.exports = { async execute(args, ctx) { ... } }` di mana ctx menyediakan fetch, webSearch, webReader, timeUtil, projectRoot, dan requireFromApp.',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                slug: { type: 'string', description: 'Identifier unik huruf kecil & underscore, misal "cek_gempa_bmkg".' },
+                name: { type: 'string', description: 'Nama skill yang mudah dibaca.' },
+                description: { type: 'string', description: 'Deskripsi singkat kapan dan untuk apa skill ini dipakai.' },
+                instructions_md: { type: 'string', description: 'Panduan lengkap markdown (SKILL.md) cara kerja dan aturan skill.' },
+                parameters_schema: { type: 'object', description: 'JSON Schema parameter untuk tool `skill_<slug>`.' },
+                handler_code: { type: 'string', description: 'Kode Node.js CommonJS opsional mengekspor `{ async execute(args, ctx) }` agar skill bisa langsung dieksekusi.' },
+                smoke_test_args: { type: 'object', description: 'Argumen opsional untuk smoke-test otomatis handler sebelum disimpan.' }
+            },
+            required: ['slug', 'name', 'description', 'instructions_md']
+        }
+    },
+    {
+        name: 'request_delete_skill',
+        description: 'Ajukan penghapusan skill dinamis tertentu (membutuhkan konfirmasi user).',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                slug: { type: 'string' },
+                reason: { type: 'string' }
+            },
+            required: ['slug']
+        }
+    },
+    {
+        name: 'inspect_codebase',
+        description: 'Baca struktur file, cari simbol/teks, atau baca baris kode sumber Niki di src/ dan tests/ (read-only) sebelum memperbaiki bug atau meng-upgrade kode inti.',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                action: { type: 'string', enum: ['list_files', 'search', 'read_file'] },
+                file_path: { type: 'string', description: 'Path relatif dari root project untuk action=read_file.' },
+                query: { type: 'string', description: 'Kata kunci pencarian untuk action=search.' },
+                start_line: { type: 'integer', description: 'Baris awal (default 1).' },
+                end_line: { type: 'integer', description: 'Baris akhir (maks +200 baris).' }
+            },
+            required: ['action']
+        }
+    },
+    {
+        name: 'request_core_patch',
+        description: 'Uji patch kode inti (hanya file di src/ atau tests/) lewat syntax check + staged `node --test`, lalu ajukan konfirmasi user sebelum dipasang & restart PM2.',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                summary: { type: 'string', description: 'Ringkasan jelas apa yang diperbaiki/ditambahkan.' },
+                restart_after: { type: 'boolean', description: 'Restart proses bot setelah dipasang (default true).' },
+                changes: {
+                    type: 'array',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            file_path: { type: 'string', description: 'Path relatif file di src/ atau tests/.' },
+                            mode: { type: 'string', enum: ['replace', 'write'] },
+                            target: { type: 'string', description: 'Teks persis yang akan diganti (untuk mode=replace).' },
+                            replacement: { type: 'string', description: 'Teks pengganti (untuk mode=replace).' },
+                            content: { type: 'string', description: 'Isi lengkap file (untuk mode=write).' }
+                        },
+                        required: ['file_path', 'mode']
+                    }
+                }
+            },
+            required: ['summary', 'changes']
+        }
+    },
+    {
+        name: 'request_npm_install',
+        description: 'Ajukan instalasi package npm baru (--omit=dev) di server VPS (membutuhkan konfirmasi user).',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                packages: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'Daftar nama package npm (1-5 package).'
+                },
+                reason: { type: 'string' }
+            },
+            required: ['packages']
+        }
+    },
+    {
+        name: 'list_patch_backups',
+        description: 'Lihat daftar backup patch kode inti yang tersedia untuk rollback.',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                limit: { type: 'integer' }
+            }
+        }
+    },
+    {
+        name: 'request_rollback_patch',
+        description: 'Ajukan rollback/pemulihan kode inti ke snapshot backup sebelumnya (membutuhkan konfirmasi user).',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                backup_id: { type: 'string', description: 'Opsional ID backup; kosongkan untuk rollback ke backup terbaru.' },
+                reason: { type: 'string' }
+            }
+        }
     }
 ];
 
-function getToolDeclarations() {
-    return TOOL_DECLARATIONS;
+function getToolDeclarations(extraDeclarations = []) {
+    return Array.isArray(extraDeclarations) && extraDeclarations.length > 0
+        ? [...TOOL_DECLARATIONS, ...extraDeclarations]
+        : TOOL_DECLARATIONS;
 }
 
-function getGeminiTools() {
-    return [{ functionDeclarations: TOOL_DECLARATIONS }];
+function getGeminiTools(extraDeclarations = []) {
+    return [{ functionDeclarations: getToolDeclarations(extraDeclarations) }];
 }
 
 module.exports = {

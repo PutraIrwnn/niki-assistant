@@ -11,7 +11,7 @@ const { getGeminiTools } = require('./ai/nikiTools');
 const { readWebpageSummary } = require('./utils/webReader');
 const { performWebSearch } = require('./utils/webSearch');
 
-const AFFIRMATIVE_RE = /^(ya|iya|gas|lanjut|oke|ok|bener|setuju|hapus aja|ubah aja)\b/i;
+const AFFIRMATIVE_RE = /^(ya|iya|gas|lanjut|lanjutkan|oke|ok|bener|betul|setuju|sip|siap|yoi|yap|yup|boleh|acc|eksekusi|pasang|hapus aja|ubah aja)\b/i;
 const AFFIRMATIVE_NEGATION_RE = /\b(gak\s+jadi|ga\s+jadi|nggak\s+jadi|enggak\s+jadi|tidak\s+jadi|batal|cancel|jangan)\b/i;
 const SUMMARY_INTENT_RE = /(rangkum|ringkas|baca|isi|jelasin|summarize|summary)/i;
 const FOLLOWUP_MEDIA_RE = /(file|pdf|dokumen|surat|gambar|foto|screenshot|\bss\b|lampiran|materi|isi|rangkum|ringkas|baca|jelasin|jelaskan|pelajari|diskusi|maksud|artinya|apaan|apa\s+itu|apa\s+tuh|itu\s+apa|ini\s+apa|tadi|barusan|di\s+atas|simpan|simpen|vault|catat|deadline)/i;
@@ -83,8 +83,10 @@ class NikiOrchestrator {
         memoryService = null,
         expenseService = null,
         weatherService = null,
+        skillManagerService = null,
+        selfUpgradeService = null,
         timeUtil = defaultTimeUtil,
-        maxToolRounds = 5,
+        maxToolRounds = 8,
         historyLimit = 12,
         pendingTtlMinutes = 5
     } = {}) {
@@ -100,6 +102,8 @@ class NikiOrchestrator {
         this.memoryService = memoryService;
         this.expenseService = expenseService;
         this.weatherService = weatherService;
+        this.skillManagerService = skillManagerService;
+        this.selfUpgradeService = selfUpgradeService;
         this.timeUtil = timeUtil;
         this.maxToolRounds = maxToolRounds;
         this.historyLimit = historyLimit;
@@ -277,8 +281,11 @@ class NikiOrchestrator {
         let finalText = '';
 
         try {
-            const tools = getGeminiTools();
             for (let round = 0; round < this.maxToolRounds; round++) {
+                const dynamicDecls = this.skillManagerService?.getDynamicToolDeclarations
+                    ? await this.skillManagerService.getDynamicToolDeclarations()
+                    : [];
+                const tools = getGeminiTools(dynamicDecls);
                 const turn = await this.geminiClient.generateTurn({
                     systemInstruction,
                     contents,
@@ -384,12 +391,12 @@ class NikiOrchestrator {
             ? this.timeUtil.buildWeekCalendarWib(now)
             : null;
 
-        const [todaySchedule, upcomingTasks, upcomingReminders, memories, quotedReminder] = await Promise.all([
+        const [todaySchedule, upcomingTasks, upcomingReminders, memories, quotedReminder, learnedSkills] = await Promise.all([
             this.courseService?.getEffectiveScheduleForDate
                 ? this.courseService.getEffectiveScheduleForDate(todayStr).catch(() => [])
                 : Promise.resolve([]),
             this.taskService?.getUpcomingTasks
-                ? this.taskService.getUpcomingTasks(7).catch(() => [])
+                ? this.taskService.getUpcomingTasks(14).catch(() => [])
                 : Promise.resolve([]),
             this.reminderService?.listUpcomingPending
                 ? this.reminderService.listUpcomingPending(now, 20).catch(() => [])
@@ -399,7 +406,10 @@ class NikiOrchestrator {
                 : Promise.resolve([]),
             quotedStanzaId && this.reminderService?.findByWaMessageId
                 ? this.reminderService.findByWaMessageId(quotedStanzaId).catch(() => null)
-                : Promise.resolve(null)
+                : Promise.resolve(null),
+            this.skillManagerService?.getPromptSummaries
+                ? this.skillManagerService.getPromptSummaries().catch(() => [])
+                : Promise.resolve([])
         ]);
 
         return {
@@ -412,7 +422,8 @@ class NikiOrchestrator {
             upcomingTasks,
             upcomingReminders,
             memories,
-            quotedReminder
+            quotedReminder,
+            learnedSkills
         };
     }
 
@@ -424,8 +435,9 @@ class NikiOrchestrator {
             ctx.weekCalendar?.nextWeekLine ? `Kalender minggu depan (Senin-Minggu WIB): ${ctx.weekCalendar.nextWeekLine}` : '',
             `Memori jangka panjang tentang user: ${JSON.stringify(ctx.memories || [])}`,
             `Jadwal kuliah hari ini: ${JSON.stringify(ctx.todaySchedule || [])}`,
-            `Tugas aktif 7 hari ke depan: ${JSON.stringify(ctx.upcomingTasks || [])}`,
+            `Tugas aktif 14 hari ke depan: ${JSON.stringify(ctx.upcomingTasks || [])}`,
             `Pengingat/agenda aktif mendatang: ${JSON.stringify(ctx.upcomingReminders || [])}`,
+            this.skillManagerService ? `Skill dinamis yang sudah dipelajari Niki: ${JSON.stringify(ctx.learnedSkills || [])}` : '',
             ctx.quotedReminder ? `User me-reply pesan reminder ini: ${JSON.stringify(ctx.quotedReminder)}` : '',
             'Aturan penting:',
             '- Gunakan tools untuk membaca/mengubah data; jangan pernah mengarang jadwal, tugas, catatan, pengingat, pengeluaran, memori, atau isi file.',
@@ -433,9 +445,12 @@ class NikiOrchestrator {
             '- Jika user menyebut nama hari atau minggu relatif ("hari Minggu minggu ini", "Kamis minggu ini", "Sabtu besok", "minggu depan hari Selasa", "Senin nanti") atau menanyakan tanggal suatu hari, WAJIB langsung lihat Kalender WIB di atas — JANGAN menyuruh user cek kalender sendiri. Langsung sebutkan tanggal pastinya secara natural (misal "Minggu, 22 November") dan isi tanggal YYYY-MM-DD yang tepat ke parameter tool. Jika hari pada minggu berjalan sudah lewat tapi konteksnya rencana ke depan, gunakan hari tersebut di minggu depan.',
             '- Saat user minta diingatkan urusan pribadi, agenda keluar, janji, rapat, atau hal di luar tugas kuliah (misal "ingetin gua jam 15.00 mau pergi ke coffee shop"), WAJIB panggil tool `create_reminder` agar benar-benar tersimpan di database dan dikirim otomatis oleh scheduler. Secara default pengingat dipasang 1 jam (60 menit) sebelum jam acara (contoh pergi jam 15:00 -> diingatkan jam 14:00 WIB) dan sebutkan jam pengingat yang terpasang.',
             '- JANGAN pernah bilang "nanti aku ingetin yaa" tanpa memanggil tool `create_reminder` atau `snooze_reminder` / `create_task`.',
+            '- Jika user menyatakan tugas sudah selesai ("tugas ... udah selesai", "udah kelar", "udah beres", "tugas minggu ini udah selesai") atau melaporkan progress tugas, WAJIB langsung panggil `complete_task_or_reminder` (atau `update_task_progress` jika baru sebagian) dengan `task_id` dari daftar tugas atau `task_query` berisi judul/matkul — JANGAN gunakan `request_edit_task` hanya untuk menandai tugas selesai. Jika perlu melihat tugas yang lebih jauh atau seluruh tugas aktif, panggil `get_tasks` dengan `include_all_open: true`. Pastikan memeriksa `success` dari hasil tool sebelum bilang sudah ditandai selesai.',
             '- Jika user bercerita tentang preferensi, kebiasaan, fakta diri, kontak penting, atau minta diingat permanen ("inget ya...", "aku gak suka..."), panggil tool `remember_fact` supaya tersimpan di memori jangka panjang.',
             '- Jika user menyebut pengeluaran uang ("beli kopi 28rb", "bayar parkir 5000") atau mengirim foto struk belanja, panggil `log_expense`. Jika tanya rekap jajan/pengeluaran, panggil `get_expense_summary`.',
-            '- Jika user bertanya hal terkini atau fakta umum di luar data lokal (berita, beasiswa, harga, info event tanpa URL), panggil `web_search`. Jika user bertanya cuaca, suhu, UV index, atau potensi hujan di Karawang/kota default hari ini, panggil `get_weather`. Jika user mengirim URL tertentu untuk dibaca, panggil `fetch_webpage_info`.',
+            '- Jika user bertanya hal terkini atau fakta umum di luar data lokal (berita, beasiswa, harga, info event tanpa URL), panggil `web_search`. Jika user bertanya cuaca, suhu, UV index, atau potensi hujan untuk kota mana pun (misal "cuaca Semarang", "hujan di Bandung gak?"), WAJIB panggil `get_weather` dengan parameter `city` sesuai kota yang ditanya (atau kosongkan `city` untuk Karawang). Jika user mengirim URL tertentu untuk dibaca, panggil `fetch_webpage_info`.',
+            '- Kemampuan belajar skill mandiri (Hermes-style): Jika user meminta kemampuan/workflow/perhitungan/API baru yang belum ada di tool bawaan atau Niki belum bisa melakukannya, cek dulu `Skill dinamis yang sudah dipelajari Niki` (panggil `read_skill` bila perlu detailnya). Jika belum ada, buat skill reusable baru lewat `upsert_skill` (sertakan `SKILL.md` + `handler_code` Node.js memakai `fetch`/`ctx.webSearch`/`ctx.webReader`), lalu langsung jalankan tool `skill_<slug>` yang otomatis aktif di putaran berikutnya.',
+            '- Kemampuan perbaikan/upgrade kode inti (Self-Patcher ber-gate): Jika user melaporkan bug internal Niki atau meminta Niki meng-upgrade kode sumbernya sendiri di server, wajib cek kode dulu pakai `inspect_codebase`, siapkan dan verifikasi patch otomatis lewat `request_core_patch` (atau `request_npm_install` jika butuh package npm baru), lalu minta user membalas "iya" untuk menerapkan patch & restart bot. Jika setelah dipasang ada kendala, gunakan `list_patch_backups` dan `request_rollback_patch`.',
             '- User sering meneruskan (forward), meng-quote, atau meng-copy pernyataan/chat dari orang lain (dosen, teman, pengumuman), link web, PDF, atau gambar untuk minta dijelaskan ("ini tuh apa", "maksudnya gimana", "coba dipelajari/didiskusikan"). Bantu baca, jelaskan intinya, maksud pengirimnya, poin penting, serta langkah/deadline yang relevan kalau ada.',
             '- JANGAN berasumsi file PDF, gambar, atau link yang dikirim user adalah "jadwal matkul" atau "salah kirim" kecuali isinya memang jadwal kuliah atau user sendiri yang meminta input jadwal.',
             '- Kalau ada URL (http/https) di pesan user dan user minta dipelajari/dijelaskan, panggil tool `fetch_webpage_info` terlebih dulu. Kalau halaman gagal diakses atau kosong (butuh login / JS-only), sampaikan dengan lembut dan tawarkan bantu jelaskan kalau user kirim teks atau screenshot-nya.',
@@ -450,7 +465,7 @@ class NikiOrchestrator {
         ].filter(Boolean).join('\n');
     }
 
-    async _createPendingAction(chatJid, actionType, payload, summary) {
+    async _createPendingAction(chatJid, actionType, payload, summary, ttlMinutes = this.pendingTtlMinutes) {
         const now = this.timeUtil.getNowWib();
         if (this.pendingRepo && typeof this.pendingRepo.findActive === 'function' && typeof this.pendingRepo.resolve === 'function') {
             const prior = await this.pendingRepo.findActive(chatJid, now);
@@ -458,7 +473,7 @@ class NikiOrchestrator {
                 await this.pendingRepo.resolve(prior.id, 'cancelled');
             }
         }
-        const expiresAt = this.timeUtil.addMinutes(now, this.pendingTtlMinutes);
+        const expiresAt = this.timeUtil.addMinutes(now, ttlMinutes);
         const created = await this.pendingRepo.create({
             chat_jid: chatJid,
             action_type: actionType,
@@ -521,9 +536,70 @@ class NikiOrchestrator {
                 await this.expenseService.deleteExpense(payload.expenseId || payload.id);
                 return `Oke, catatan pengeluarannya udah aku hapus ya (${pending.summary || ''}).`.trim();
             }
+            case 'delete_skill': {
+                if (!this.skillManagerService?.deleteSkill) {
+                    throw new Error('SkillManagerService tidak tersedia');
+                }
+                const res = await this.skillManagerService.deleteSkill(payload.slug);
+                return `Siap, skill "${res.slug}" udah berhasil aku hapus ya.`;
+            }
+            case 'apply_core_patch': {
+                if (!this.selfUpgradeService?.applyConfirmedCorePatch) {
+                    throw new Error('SelfUpgradeService tidak tersedia');
+                }
+                const res = await this.selfUpgradeService.applyConfirmedCorePatch(payload);
+                const restartNote = res.restarting
+                    ? ' Bot lagi aku restart otomatis bentar biar perubahannya langsung aktif.'
+                    : '';
+                return `Mantap, update kode inti udah berhasil aku pasang (${res.touchedFiles.join(', ')}; backup ${res.backupId}).${restartNote}`;
+            }
+            case 'npm_install': {
+                if (!this.selfUpgradeService?.applyConfirmedNpmInstall) {
+                    throw new Error('SelfUpgradeService tidak tersedia');
+                }
+                const res = await this.selfUpgradeService.applyConfirmedNpmInstall(payload);
+                return `Berhasil install package npm: ${res.installed.join(', ')}. Sekarang udah siap dipakai ya.`;
+            }
+            case 'rollback_patch': {
+                if (!this.selfUpgradeService?.applyConfirmedRollback) {
+                    throw new Error('SelfUpgradeService tidak tersedia');
+                }
+                const res = await this.selfUpgradeService.applyConfirmedRollback(payload);
+                const restartNote = res.restarting
+                    ? ' Bot lagi aku restart otomatis bentar ke versi sebelumnya.'
+                    : '';
+                return `Oke, kode berhasil di-rollback ke backup ${res.backupId} (${res.restoredFiles.join(', ')}).${restartNote}`;
+            }
             default:
                 throw new Error(`Unknown pending action type: ${pending.action_type}`);
         }
+    }
+
+    async _resolveTaskIdFromArgs(args = {}) {
+        if (args.task_id !== undefined && args.task_id !== null && Number(args.task_id) > 0) {
+            return { taskId: Number(args.task_id) };
+        }
+        const query = String(args.task_query || '').trim();
+        if (!query) {
+            return { error: 'task_id atau task_query wajib diisi.' };
+        }
+        if (!this.taskService || typeof this.taskService.findOpenTasksByQuery !== 'function') {
+            return { error: 'Pencarian tugas berdasarkan nama tidak tersedia.' };
+        }
+        const courses = this.courseService?.courseRepo?.listCourses
+            ? await this.courseService.courseRepo.listCourses().catch(() => [])
+            : [];
+        const matches = await this.taskService.findOpenTasksByQuery(query, courses);
+        if (matches.length === 1) {
+            return { taskId: matches[0].id };
+        }
+        if (matches.length === 0) {
+            return { error: `Tugas aktif yang cocok dengan "${query}" tidak ditemukan.` };
+        }
+        return {
+            error: `Ada beberapa tugas aktif yang mirip (${matches.map(m => `${m.id}: ${m.title}`).join(', ')}). Tanyakan atau pilih ID yang spesifik.`,
+            candidates: matches.map(m => ({ id: m.id, title: m.title, deadline_at: m.deadline_at }))
+        };
     }
 
     async _executeToolCall(fc, { chatJid, media, attachments, now }) {
@@ -543,6 +619,13 @@ class NikiOrchestrator {
                 return { courses };
             }
             case 'get_tasks': {
+                if ((args.include_all_open || args.include_completed) && typeof this.taskService.listOpenTasks === 'function') {
+                    return {
+                        tasks: await this.taskService.listOpenTasks({
+                            includeCompleted: Boolean(args.include_completed)
+                        })
+                    };
+                }
                 return { tasks: await this.taskService.getUpcomingTasks(args.days_ahead || 7) };
             }
             case 'search_notes': {
@@ -610,23 +693,48 @@ class NikiOrchestrator {
                 return { steps: await this.taskService.addTaskSteps(args.task_id, args.steps || []) };
             }
             case 'update_task_progress': {
-                return await this.taskService.updateProgress({
-                    taskId: args.task_id,
+                const resolved = await this._resolveTaskIdFromArgs(args);
+                if (resolved.error) {
+                    return { success: false, ...resolved };
+                }
+                const updated = await this.taskService.updateProgress({
+                    taskId: resolved.taskId,
                     status: args.status,
                     progressPct: args.progress_pct,
                     stepId: args.step_id,
                     stepDone: args.step_done
                 });
+                if (updated === null) {
+                    return { success: false, error: `Tugas ID ${resolved.taskId} tidak ditemukan.` };
+                }
+                return updated;
             }
             case 'complete_task_or_reminder': {
                 let task = null;
-                if (args.task_id && this.taskService?.markTaskDone) {
-                    task = await this.taskService.markTaskDone(args.task_id);
+                let hasTaskTarget = Boolean(args.task_id || (args.task_query && String(args.task_query).trim()));
+                if (hasTaskTarget) {
+                    const resolved = await this._resolveTaskIdFromArgs(args);
+                    if (resolved.error) {
+                        return { success: false, ...resolved, reminder_id: args.reminder_id || null };
+                    }
+                    if (this.taskService?.markTaskDone) {
+                        task = await this.taskService.markTaskDone(resolved.taskId);
+                        if (task === null) {
+                            return {
+                                success: false,
+                                error: `Tugas ID ${resolved.taskId} tidak ditemukan.`,
+                                reminder_id: args.reminder_id || null
+                            };
+                        }
+                    }
                 }
                 if (args.reminder_id && this.reminderService?.markReminderDone) {
                     await this.reminderService.markReminderDone(args.reminder_id);
                 }
-                return { success: true, task, reminder_id: args.reminder_id || null };
+                if (!hasTaskTarget && !args.reminder_id) {
+                    return { success: false, error: 'task_id, task_query, atau reminder_id harus diisi.' };
+                }
+                return { success: true, task: task ?? null, reminder_id: args.reminder_id || null };
             }
             case 'snooze_reminder': {
                 if (!this.reminderService?.createSnooze) {
@@ -863,10 +971,14 @@ class NikiOrchestrator {
                 });
             }
             case 'get_weather': {
+                const city = args.city ? String(args.city).trim() : '';
                 if (this.weatherService && typeof this.weatherService.getForecast === 'function') {
-                    return await this.weatherService.getForecast(this.timeUtil.getNowWib());
+                    return await this.weatherService.getForecast(
+                        this.timeUtil.getNowWib(),
+                        city ? { city } : undefined
+                    );
                 }
-                return await this.webSearcher('prakiraan cuaca Karawang hari ini', {
+                return await this.webSearcher(`prakiraan cuaca ${city || 'Karawang'} hari ini`, {
                     geminiClient: this.geminiClient
                 });
             }
@@ -881,8 +993,96 @@ class NikiOrchestrator {
             case 'web_search': {
                 return await this.webSearcher(args.query, { geminiClient: this.geminiClient });
             }
-            default:
+
+            // --- HERMES-STYLE DYNAMIC SKILLS & SELF-UPGRADE ---
+            case 'list_skills': {
+                if (!this.skillManagerService?.listSkills) {
+                    return { skills: [] };
+                }
+                return { skills: await this.skillManagerService.listSkills() };
+            }
+            case 'read_skill': {
+                if (!this.skillManagerService?.readSkill) {
+                    return { error: 'SkillManagerService tidak tersedia.' };
+                }
+                return await this.skillManagerService.readSkill(args.slug);
+            }
+            case 'upsert_skill': {
+                if (!this.skillManagerService?.upsertSkill) {
+                    return { error: 'SkillManagerService tidak tersedia.' };
+                }
+                return await this.skillManagerService.upsertSkill({
+                    slug: args.slug,
+                    name: args.name,
+                    description: args.description,
+                    instructions_md: args.instructions_md,
+                    parameters_schema: args.parameters_schema || null,
+                    handler_code: args.handler_code || null,
+                    smoke_test_args: args.smoke_test_args
+                });
+            }
+            case 'request_delete_skill': {
+                if (!this.skillManagerService) {
+                    return { error: 'SkillManagerService tidak tersedia.' };
+                }
+                const payload = { slug: args.slug };
+                const summary = args.reason || `Hapus skill dinamis "${args.slug}"`;
+                return await this._createPendingAction(chatJid, 'delete_skill', payload, summary);
+            }
+            case 'inspect_codebase': {
+                if (!this.selfUpgradeService?.inspectCodebase) {
+                    return { error: 'SelfUpgradeService tidak tersedia.' };
+                }
+                return await this.selfUpgradeService.inspectCodebase(args);
+            }
+            case 'request_core_patch': {
+                if (!this.selfUpgradeService?.prepareAndVerifyCorePatch) {
+                    return { error: 'SelfUpgradeService tidak tersedia.' };
+                }
+                const verified = await this.selfUpgradeService.prepareAndVerifyCorePatch({
+                    summary: args.summary,
+                    changes: args.changes,
+                    restart_after: args.restart_after !== false
+                });
+                if (!verified.ok) {
+                    return verified;
+                }
+                const summary = `Patch kode inti (${verified.touchedFiles.join(', ')}): ${args.summary}`;
+                const pending = await this._createPendingAction(chatJid, 'apply_core_patch', verified.payload, summary, 10);
+                return {
+                    ...pending,
+                    testPassed: verified.testPassed,
+                    touchedFiles: verified.touchedFiles
+                };
+            }
+            case 'request_npm_install': {
+                if (!this.selfUpgradeService?.validateNpmPackages) {
+                    return { error: 'SelfUpgradeService tidak tersedia.' };
+                }
+                const packages = this.selfUpgradeService.validateNpmPackages(args.packages);
+                const summary = args.reason || `Install npm package: ${packages.join(', ')}`;
+                return await this._createPendingAction(chatJid, 'npm_install', { packages }, summary, 10);
+            }
+            case 'list_patch_backups': {
+                if (!this.selfUpgradeService?.listBackups) {
+                    return { backups: [] };
+                }
+                return { backups: await this.selfUpgradeService.listBackups(args.limit || 10) };
+            }
+            case 'request_rollback_patch': {
+                if (!this.selfUpgradeService) {
+                    return { error: 'SelfUpgradeService tidak tersedia.' };
+                }
+                const payload = { backup_id: args.backup_id || null };
+                const summary = args.reason || `Rollback kode ke backup ${args.backup_id || 'terbaru'}`;
+                return await this._createPendingAction(chatJid, 'rollback_patch', payload, summary, 10);
+            }
+            default: {
+                if (name.startsWith('skill_') && this.skillManagerService?.executeSkillTool) {
+                    return await this.skillManagerService.executeSkillTool(name, args, { chatJid, now });
+                }
                 throw new Error(`Unknown tool: ${name}`);
+            }
         }
     }
 }

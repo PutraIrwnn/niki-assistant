@@ -214,6 +214,13 @@ class TaskService {
             throw new Error('taskId is required for markTaskDone');
         }
 
+        if (typeof this.taskRepo.findTaskById === 'function') {
+            const existing = await this.taskRepo.findTaskById(taskId);
+            if (!existing) {
+                return null;
+            }
+        }
+
         const steps = await this.taskRepo.listSteps(taskId);
         if (steps && steps.length > 0) {
             for (const s of steps) {
@@ -290,6 +297,55 @@ class TaskService {
         return allTasks
             .filter(t => t.status !== 'selesai' && t.deadline_at && parseDateTimeWib(t.deadline_at) <= cutoff)
             .sort((a, b) => parseDateTimeWib(a.deadline_at) - parseDateTimeWib(b.deadline_at));
+    }
+
+    /**
+     * Lists tasks with optional inclusion of completed tasks, sorted by deadline ascending.
+     * @param {Object} [options]
+     * @param {boolean} [options.includeCompleted=false]
+     * @returns {Promise<Array<Object>>}
+     */
+    async listOpenTasks({ includeCompleted = false } = {}) {
+        const allTasks = await this.taskRepo.listTasks();
+        return allTasks
+            .filter(t => includeCompleted || t.status !== 'selesai')
+            .sort((a, b) => {
+                if (!a.deadline_at && !b.deadline_at) return 0;
+                if (!a.deadline_at) return 1;
+                if (!b.deadline_at) return -1;
+                return parseDateTimeWib(a.deadline_at) - parseDateTimeWib(b.deadline_at);
+            });
+    }
+
+    /**
+     * Finds open tasks matching a natural-language query against title, notes, or course name/alias.
+     * @param {string} query
+     * @param {Array<Object>} [courses=[]]
+     * @returns {Promise<Array<Object>>}
+     */
+    async findOpenTasksByQuery(query, courses = []) {
+        const q = String(query || '').trim().toLowerCase();
+        if (!q) return [];
+
+        const openTasks = await this.listOpenTasks({ includeCompleted: false });
+        if (openTasks.length === 0) return [];
+
+        const exact = openTasks.find(t => String(t.title || '').trim().toLowerCase() === q);
+        if (exact) return [exact];
+
+        const courseMap = new Map();
+        for (const c of (courses || [])) {
+            if (c?.id !== undefined) {
+                courseMap.set(c.id, `${c.name || ''} ${c.alias || ''}`.toLowerCase());
+            }
+        }
+
+        const tokens = q.split(/\s+/).filter(tok => tok.length >= 2);
+        return openTasks.filter(t => {
+            const haystack = `${t.title || ''} ${t.notes || ''} ${courseMap.get(t.course_id) || ''}`.toLowerCase();
+            if (haystack.includes(q)) return true;
+            return tokens.length > 0 && tokens.every(tok => haystack.includes(tok));
+        });
     }
 }
 

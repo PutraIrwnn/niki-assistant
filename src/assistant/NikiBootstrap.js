@@ -26,6 +26,8 @@ const ReminderService = require('./services/ReminderService');
 const MemoryService = require('./services/MemoryService');
 const ExpenseService = require('./services/ExpenseService');
 const WeatherService = require('./services/WeatherService');
+const SkillManagerService = require('./services/SkillManagerService');
+const SelfUpgradeService = require('./services/SelfUpgradeService');
 
 const GeminiClient = require('./ai/GeminiClient');
 const NikiOrchestrator = require('./NikiOrchestrator');
@@ -33,6 +35,9 @@ const NikiScheduler = require('./scheduler/NikiScheduler');
 
 function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
     const storageDir = env.STORAGE_DIR || path.resolve(process.cwd(), 'storage', 'materials');
+    const skillsDir = env.SKILLS_DIR || path.resolve(process.cwd(), 'storage', 'skills');
+    const backupsDir = env.BACKUPS_DIR || path.resolve(process.cwd(), 'storage', 'backups');
+    const isTestEnv = env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT);
     const portalUrl = env.PORTAL_ABSEN_URL || 'https://sipt2.ubpkarawang.ac.id/apps';
     const rawOwner = env.OWNER_JID || env.ASSISTANT_OWNER_JID || '';
     const ownerDigits = normalizePhone(rawOwner);
@@ -72,6 +77,24 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
         longitude: env.WEATHER_LON
     });
 
+    const { performWebSearch } = require('./utils/webSearch');
+    const { readWebpageSummary } = require('./utils/webReader');
+
+    const skillManagerService = overrides.skillManagerService || new SkillManagerService({
+        skillsDir,
+        projectRoot: process.cwd(),
+        webSearcher: performWebSearch,
+        webReader: readWebpageSummary
+    });
+    skillManagerService.ensureLoaded().catch(() => {});
+
+    const selfUpgradeService = overrides.selfUpgradeService || new SelfUpgradeService({
+        projectRoot: process.cwd(),
+        backupsDir,
+        enableProcessRestart: !isTestEnv && env.ENABLE_SELF_RESTART !== 'false',
+        pm2AppName: env.PM2_APP_NAME || 'niki'
+    });
+
     const orchestrator = new NikiOrchestrator({
         geminiClient,
         pendingRepo,
@@ -84,7 +107,9 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
         reminderService,
         memoryService,
         expenseService,
-        weatherService
+        weatherService,
+        skillManagerService,
+        selfUpgradeService
     });
 
     const nikiScheduler = new NikiScheduler({
@@ -115,7 +140,9 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
     return {
         nikiAssistant,
         nikiScheduler,
-        orchestrator
+        orchestrator,
+        skillManagerService,
+        selfUpgradeService
     };
 }
 

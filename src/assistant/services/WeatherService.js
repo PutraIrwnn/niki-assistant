@@ -113,13 +113,84 @@ class WeatherService {
     }
 
     /**
-     * Fetches live current weather, remaining-day UV peak, and rain forecast from Open-Meteo.
-     * @param {Date|string|number} [nowDate]
+     * Resolves city name to latitude/longitude using Open-Meteo Geocoding API.
+     * Falls back to default configured city when empty or matching default.
+     * @param {string} [cityQuery]
      * @returns {Promise<Object>}
      */
-    async getForecast(nowDate = this.timeUtil.getNowWib()) {
+    async resolveCoordinates(cityQuery) {
+        const trimmed = String(cityQuery || '').trim();
+        if (!trimmed || trimmed.toLowerCase() === this.city.toLowerCase()) {
+            return {
+                ok: true,
+                city: this.city,
+                latitude: this.latitude,
+                longitude: this.longitude
+            };
+        }
+
         if (typeof this.fetchImpl !== 'function') {
             return { ok: false, error: 'Fetch tidak tersedia.' };
+        }
+
+        try {
+            const geoUrl = new URL('https://geocoding-api.open-meteo.com/v1/search');
+            geoUrl.searchParams.set('name', trimmed);
+            geoUrl.searchParams.set('count', '1');
+            geoUrl.searchParams.set('language', 'id');
+            geoUrl.searchParams.set('format', 'json');
+
+            const res = await this.fetchImpl(geoUrl.toString(), {
+                signal: AbortSignal.timeout(10000)
+            });
+            if (!res.ok) {
+                return { ok: false, error: `Geocoding HTTP ${res.status}` };
+            }
+
+            const data = await res.json();
+            const loc = Array.isArray(data?.results) ? data.results[0] : null;
+            if (!loc || !Number.isFinite(Number(loc.latitude)) || !Number.isFinite(Number(loc.longitude))) {
+                return { ok: false, error: `Kota "${trimmed}" tidak ditemukan.` };
+            }
+
+            return {
+                ok: true,
+                city: loc.name || trimmed,
+                admin1: loc.admin1 || null,
+                country: loc.country || null,
+                latitude: Number(loc.latitude),
+                longitude: Number(loc.longitude)
+            };
+        } catch (err) {
+            return {
+                ok: false,
+                error: err?.message || `Gagal mencari koordinat kota "${trimmed}".`
+            };
+        }
+    }
+
+    /**
+     * Fetches live current weather, remaining-day UV peak, and rain forecast from Open-Meteo.
+     * @param {Date|string|number} [nowDate]
+     * @param {Object} [options]
+     * @param {string} [options.city]
+     * @returns {Promise<Object>}
+     */
+    async getForecast(nowDate = this.timeUtil.getNowWib(), options = {}) {
+        if (typeof this.fetchImpl !== 'function') {
+            return { ok: false, error: 'Fetch tidak tersedia.' };
+        }
+
+        const coords = options?.city
+            ? await this.resolveCoordinates(options.city)
+            : {
+                ok: true,
+                city: this.city,
+                latitude: this.latitude,
+                longitude: this.longitude
+            };
+        if (!coords.ok) {
+            return coords;
         }
 
         const dateStr = this.timeUtil.formatDateWib(nowDate);
@@ -127,8 +198,8 @@ class WeatherService {
         const currentHour = Number(String(timeStr).split(':')[0]) || 0;
 
         const url = new URL('https://api.open-meteo.com/v1/forecast');
-        url.searchParams.set('latitude', String(this.latitude));
-        url.searchParams.set('longitude', String(this.longitude));
+        url.searchParams.set('latitude', String(coords.latitude));
+        url.searchParams.set('longitude', String(coords.longitude));
         url.searchParams.set('current', 'temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,is_day');
         url.searchParams.set('hourly', 'temperature_2m,precipitation_probability,weather_code,uv_index');
         url.searchParams.set('daily', 'weather_code,temperature_2m_max,temperature_2m_min,uv_index_max,precipitation_probability_max');
@@ -189,7 +260,9 @@ class WeatherService {
 
             return {
                 ok: true,
-                city: this.city,
+                city: coords.city,
+                region: coords.admin1 || null,
+                country: coords.country || null,
                 dateStr,
                 timeStr,
                 currentTempC: Number.isFinite(Number(current.temperature_2m)) ? Math.round(Number(current.temperature_2m)) : null,
