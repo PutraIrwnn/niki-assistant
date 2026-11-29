@@ -9,7 +9,8 @@ Chat langsung (DM owner tanpa tanda !) untuk ngobrol dengan Niki: jadwal kuliah,
 *AI & Media*
 • \`!ai [pertanyaan]\`
 • \`!imagine [deskripsi]\`
-• \`!s\` / \`!sticker\` — ubah gambar/video jadi stiker
+• \`!s\` / \`!sticker\` — ubah gambar/video jadi stiker (video ber-audio otomatis bersuara)
+• \`!smute\` — stiker video tanpa suara
 • \`!s [Pack] | [Author]\`
 
 *Downloader*
