@@ -4,7 +4,7 @@ const { downloadMediaMessage } = require('@whiskeysockets/baileys');
 const db = require('../config/db');
 const rateLimiter = require('../utils/rateLimiter');
 const { logChat } = require('../utils/logger');
-const { isOwnerDm } = require('../assistant/utils/ownerGate');
+const { isOwnerDm, isOwnerGroupMessage, isGroupNikiTrigger } = require('../assistant/utils/ownerGate');
 
 // Muat semua file command utilitas secara dinamis
 const commands = [];
@@ -86,6 +86,63 @@ function pickMediaSource(unwrapped, msg, chatJid, quotedStanzaId) {
     };
 }
 
+function findMatchingCommand(commandText) {
+    const lower = String(commandText || '').trim().toLowerCase();
+    if (!lower) return null;
+    let best = null;
+    for (const cmd of commands) {
+        for (const alias of (cmd.aliases || [])) {
+            const a = String(alias || '').toLowerCase();
+            if (lower === a || lower.startsWith(a + ' ')) {
+                if (!best || a.length > best.alias.length) {
+                    best = { cmd, alias: a };
+                }
+            }
+        }
+    }
+    return best;
+}
+
+async function executeUtilityCommand(sock, msg, chatJid, senderJid, rawCommandText) {
+    const trimmed = String(rawCommandText || '').trim();
+    if (!trimmed) {
+        return { ok: false, error: 'Command kosong.' };
+    }
+    const normalizedCmd = trimmed.startsWith('!') ? trimmed : `!${trimmed}`;
+    const matched = findMatchingCommand(normalizedCmd);
+    if (!matched) {
+        return { ok: false, error: `Command "${normalizedCmd}" tidak dikenal.` };
+    }
+    await matched.cmd.execute(sock, msg, chatJid, normalizedCmd, senderJid);
+    return {
+        ok: true,
+        command: normalizedCmd,
+        executedCommand: matched.cmd.name,
+        alreadySentToChat: true
+    };
+}
+
+function describeAvailableMedia(unwrapped, contextInfo) {
+    const found = [];
+    const mediaKeys = ['imageMessage', 'videoMessage', 'stickerMessage', 'audioMessage', 'documentMessage'];
+    for (const k of mediaKeys) {
+        if (unwrapped?.[k]) {
+            const mime = unwrapped[k].mimetype ? ` (${unwrapped[k].mimetype})` : '';
+            found.push(`direct:${k}${mime}`);
+        }
+    }
+    const quoted = contextInfo?.quotedMessage ? unwrapMessage(contextInfo.quotedMessage) : null;
+    if (quoted) {
+        for (const k of mediaKeys) {
+            if (quoted[k]) {
+                const mime = quoted[k].mimetype ? ` (${quoted[k].mimetype})` : '';
+                found.push(`quoted:${k}${mime}`);
+            }
+        }
+    }
+    return found;
+}
+
 async function handleMessage(sock, msg) {
     if (!msg?.message || !msg?.key?.remoteJid) return;
     if (msg.key.remoteJid === 'status@broadcast' || msg.key.remoteJid.endsWith('@broadcast') || msg.key.remoteJid.endsWith('@newsletter')) {
@@ -104,11 +161,21 @@ async function handleMessage(sock, msg) {
         unwrapped.videoMessage?.caption ||
         unwrapped.documentMessage?.caption || '';
 
+    const contextInfo = unwrapped.extendedTextMessage?.contextInfo ||
+        unwrapped.imageMessage?.contextInfo ||
+        unwrapped.documentMessage?.contextInfo ||
+        unwrapped.videoMessage?.contextInfo ||
+        unwrapped.audioMessage?.contextInfo ||
+        unwrapped.stickerMessage?.contextInfo ||
+        unwrapped[messageType]?.contextInfo ||
+        null;
+
     const chatJid = msg.key.remoteJid;
     const senderJid = msg.key.participant || chatJid;
     const isGroup = chatJid.endsWith('@g.us');
     const ownerJidConfig = process.env.OWNER_JID || process.env.ASSISTANT_OWNER_JID;
     const ownerDm = isOwnerDm(msg, ownerJidConfig);
+    const ownerGroup = isOwnerGroupMessage(msg, ownerJidConfig);
     const hasDirectMedia = Boolean(unwrapped.imageMessage || unwrapped.documentMessage || unwrapped.audioMessage);
 
     if (!messageText && !(ownerDm && nikiAssistant && hasDirectMedia)) return;
@@ -135,39 +202,43 @@ async function handleMessage(sock, msg) {
         }
     }
 
-    // --- Dynamic Utility Command Routing ---
-    for (const cmd of commands) {
-        for (const alias of cmd.aliases) {
-            if (messageText.toLowerCase() === alias || messageText.toLowerCase().startsWith(alias + ' ')) {
-                const rateCheck = rateLimiter.check(senderJid, cmd.name, cmd.rateLimit);
-                if (!rateCheck.allowed) {
-                    const waitSec = Math.ceil(rateCheck.retryAfterMs / 1000);
-                    await sock.sendMessage(chatJid, {
-                        text: `⏳ Sabar ya, kamu terlalu sering memakai perintah ini.\nCoba lagi dalam *${waitSec} detik*.`
-                    }, { quoted: msg });
-                    return;
-                }
+    // --- Dynamic Utility Command Routing (open for all users) ---
+    const matchedCmd = isCommand ? findMatchingCommand(messageText) : null;
+    if (matchedCmd) {
+        const { cmd, alias } = matchedCmd;
+        const rateCheck = rateLimiter.check(senderJid, cmd.name, cmd.rateLimit);
+        if (!rateCheck.allowed) {
+            const waitSec = Math.ceil(rateCheck.retryAfterMs / 1000);
+            await sock.sendMessage(chatJid, {
+                text: `⏳ Sabar ya, kamu terlalu sering memakai perintah ini.\nCoba lagi dalam *${waitSec} detik*.`
+            }, { quoted: msg });
+            return;
+        }
 
-                try {
-                    await cmd.execute(sock, msg, chatJid, messageText, senderJid);
-                    return;
-                } catch (err) {
-                    console.error(`Error executing ${alias}:`, err);
-                }
-            }
+        try {
+            await cmd.execute(sock, msg, chatJid, messageText, senderJid);
+            return;
+        } catch (err) {
+            console.error(`Error executing ${alias}:`, err);
         }
     }
 
-    // --- Niki Personal Assistant (Owner DM, non-! only) ---
-    if (nikiAssistant && ownerDm && !isCommand) {
-        const contextInfo = unwrapped.extendedTextMessage?.contextInfo ||
-            unwrapped.imageMessage?.contextInfo ||
-            unwrapped.documentMessage?.contextInfo ||
-            unwrapped.videoMessage?.contextInfo ||
-            unwrapped.audioMessage?.contextInfo ||
-            unwrapped[messageType]?.contextInfo ||
-            null;
+    // --- Niki Personal Assistant (Owner DM, or Owner in Group when triggered) ---
+    let allowOwnerGroupNiki = false;
+    if (nikiAssistant && ownerGroup && !isCommand) {
+        allowOwnerGroupNiki = isGroupNikiTrigger({
+            text: messageText,
+            contextInfo,
+            botUser: sock?.user
+        });
+        if (!allowOwnerGroupNiki && typeof nikiAssistant.hasActivePending === 'function') {
+            allowOwnerGroupNiki = await nikiAssistant.hasActivePending(chatJid).catch(() => false);
+        }
+    }
+
+    if (nikiAssistant && (ownerDm || allowOwnerGroupNiki) && !isCommand) {
         const { quotedStanzaId, quotedText, isForwarded } = extractNikiContext(contextInfo);
+        const mediaSummary = describeAvailableMedia(unwrapped, contextInfo);
 
         let media = null;
         const mediaSource = pickMediaSource(unwrapped, msg, chatJid, quotedStanzaId);
@@ -206,11 +277,15 @@ async function handleMessage(sock, msg) {
                 quotedStanzaId,
                 quotedText,
                 isForwarded,
-                media
+                isGroup,
+                mediaSummary,
+                media,
+                runUtilityCommand: (commandText) => executeUtilityCommand(sock, msg, chatJid, senderJid, commandText)
             });
             if (reply) {
-                if (reply.text && String(reply.text).trim()) {
-                    await sock.sendMessage(chatJid, { text: reply.text }, { quoted: msg });
+                const cleanReplyText = reply.text ? String(reply.text).trim() : '';
+                if (cleanReplyText && cleanReplyText !== '__SILENT__') {
+                    await sock.sendMessage(chatJid, { text: cleanReplyText }, { quoted: msg });
                 }
                 if (Array.isArray(reply.attachments)) {
                     for (const att of reply.attachments) {

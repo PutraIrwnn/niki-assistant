@@ -123,6 +123,9 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
     });
 
     const nikiAssistant = {
+        async hasActivePending(chatJid) {
+            return orchestrator.hasActivePending(chatJid);
+        },
         async handleIncoming(sock, msg, ctx = {}) {
             const chatJid = ctx.chatJid || msg?.key?.remoteJid;
             return orchestrator.handleUserTurn({
@@ -131,7 +134,10 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
                 quotedStanzaId: ctx.quotedStanzaId || null,
                 quotedText: ctx.quotedText || null,
                 isForwarded: Boolean(ctx.isForwarded),
+                isGroup: Boolean(ctx.isGroup),
+                mediaSummary: Array.isArray(ctx.mediaSummary) ? ctx.mediaSummary : [],
                 media: ctx.media || null,
+                runUtilityCommand: typeof ctx.runUtilityCommand === 'function' ? ctx.runUtilityCommand : null,
                 waMessageId: msg?.key?.id || null
             });
         }

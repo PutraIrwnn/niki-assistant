@@ -41,7 +41,77 @@ function isOwnerDm(msg, ownerJidEnv) {
     return candidates.includes(ownerDigits);
 }
 
+function isOwnerGroupMessage(msg, ownerJidEnv) {
+    if (!ownerJidEnv || !msg?.key || msg.key.fromMe) {
+        return false;
+    }
+
+    const remoteJid = msg.key.remoteJid;
+    if (!remoteJid || !remoteJid.endsWith('@g.us')) {
+        return false;
+    }
+
+    const ownerDigits = normalizePhone(ownerJidEnv);
+    if (!ownerDigits) {
+        return false;
+    }
+
+    const candidates = [
+        msg.key.participant,
+        msg.key.participantAlt,
+        msg.key.senderPn,
+        msg.participant
+    ]
+        .map(normalizePhone)
+        .filter(Boolean);
+
+    return candidates.includes(ownerDigits);
+}
+
+function isOwnerMessage(msg, ownerJidEnv) {
+    return isOwnerDm(msg, ownerJidEnv) || isOwnerGroupMessage(msg, ownerJidEnv);
+}
+
+function normalizeJidUserPart(jid) {
+    if (!jid) return '';
+    return String(jid).split('@')[0].split(':')[0].trim().toLowerCase();
+}
+
+function isGroupNikiTrigger({ text = '', contextInfo = null, botUser = null } = {}) {
+    const cleanText = String(text || '').trim();
+    if (/\b(nik|niki)\b/i.test(cleanText)) {
+        return true;
+    }
+
+    const botIds = new Set(
+        [botUser?.id, botUser?.lid]
+            .map(normalizeJidUserPart)
+            .filter(Boolean)
+    );
+    if (botIds.size === 0 || !contextInfo || typeof contextInfo !== 'object') {
+        return false;
+    }
+
+    const mentioned = Array.isArray(contextInfo.mentionedJid) ? contextInfo.mentionedJid : [];
+    for (const jid of mentioned) {
+        if (botIds.has(normalizeJidUserPart(jid))) {
+            return true;
+        }
+    }
+
+    if (contextInfo.quotedMessage && contextInfo.participant) {
+        if (botIds.has(normalizeJidUserPart(contextInfo.participant))) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 module.exports = {
     normalizePhone,
-    isOwnerDm
+    isOwnerDm,
+    isOwnerGroupMessage,
+    isOwnerMessage,
+    isGroupNikiTrigger
 };

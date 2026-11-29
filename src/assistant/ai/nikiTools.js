@@ -548,6 +548,20 @@ const TOOL_DECLARATIONS = [
             }
         }
     },
+    {
+        name: 'run_utility_command',
+        description: 'Jalankan command utilitas bot secara langsung dari permintaan bahasa natural user (buat stiker gambar/video/ber-audio `!s`, stiker video tanpa suara `!smute`, download TikTok `!tt <url>`, YouTube `!ytmp3 <url>` / `!ytmp4 <url>`, generate gambar `!imagine <deskripsi>`, cek harga emas `!hargaemas`, kurs `!kurs <jumlah> <dari> <ke>`, jadwal bola `!jadwalbola [query]`, berita `!berita [topik]`, Wikipedia `!wiki <topik>`, atau `!menu`). Media pada pesan atau pesan yang di-reply otomatis ikut diproses.',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                command: {
+                    type: 'string',
+                    description: 'Perintah lengkap diawali `!`, contoh: "!s", "!s Pack | Author", "!smute", "!tt https://...", "!ytmp3 https://...", "!ytmp4 https://...", "!imagine kucing cyberpunk", "!hargaemas", "!kurs 100 USD IDR", "!jadwalbola", "!berita", "!wiki soekarno".'
+                }
+            },
+            required: ['command']
+        }
+    },
 
     // --- HERMES-STYLE SELF-LEARNING SKILLS & SELF-UPGRADE ---
     {

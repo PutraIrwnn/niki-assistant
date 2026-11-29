@@ -147,7 +147,30 @@ class NikiOrchestrator {
      * @param {string} [input.waMessageId]
      * @returns {Promise<{ text: string, attachments?: Array<{ buffer: Buffer, fileName: string, mimetype: string }> }>}
      */
-    async handleUserTurn({ chatJid, text = '', quotedStanzaId = null, quotedText = null, isForwarded = false, media = null, waMessageId = null } = {}) {
+    async hasActivePending(chatJid) {
+        if (!chatJid || !this.pendingRepo || typeof this.pendingRepo.findActive !== 'function') {
+            return false;
+        }
+        try {
+            const active = await this.pendingRepo.findActive(chatJid, this.timeUtil.getNowWib());
+            return Boolean(active);
+        } catch {
+            return false;
+        }
+    }
+
+    async handleUserTurn({
+        chatJid,
+        text = '',
+        quotedStanzaId = null,
+        quotedText = null,
+        isForwarded = false,
+        isGroup = false,
+        mediaSummary = [],
+        media = null,
+        runUtilityCommand = null,
+        waMessageId = null
+    } = {}) {
         const now = this.timeUtil.getNowWib();
         const userText = typeof text === 'string' ? text.trim() : '';
 
@@ -267,6 +290,12 @@ class NikiOrchestrator {
         if (isForwarded) {
             contextLines.push('[Info pesan: Pesan ini merupakan terusan (forward) dari orang lain.]');
         }
+        if (isGroup) {
+            contextLines.push('[Konteks chat: grup WhatsApp (hanya merespons owner)]');
+        }
+        if (Array.isArray(mediaSummary) && mediaSummary.length > 0) {
+            contextLines.push(`[Media pada pesan/reply: ${mediaSummary.join(', ')}]`);
+        }
         if (reusedRecentMedia && media) {
             contextLines.push(`[Konteks lampiran terbaru yang baru dikirim user: ${media.fileName || media.filename || 'lampiran'}]`);
         }
@@ -310,7 +339,7 @@ class NikiOrchestrator {
                 for (const fc of functionCalls) {
                     let toolOutput;
                     try {
-                        toolOutput = await this._executeToolCall(fc, { chatJid, media, attachments, now });
+                        toolOutput = await this._executeToolCall(fc, { chatJid, media, attachments, now, runUtilityCommand });
                     } catch (err) {
                         toolOutput = { error: err.message || 'Tool execution failed' };
                     }
@@ -449,6 +478,7 @@ class NikiOrchestrator {
             '- Jika user bercerita tentang preferensi, kebiasaan, fakta diri, kontak penting, atau minta diingat permanen ("inget ya...", "aku gak suka..."), panggil tool `remember_fact` supaya tersimpan di memori jangka panjang.',
             '- Jika user menyebut pengeluaran uang ("beli kopi 28rb", "bayar parkir 5000") atau mengirim foto struk belanja, panggil `log_expense`. Jika tanya rekap jajan/pengeluaran, panggil `get_expense_summary`.',
             '- Jika user bertanya hal terkini atau fakta umum di luar data lokal (berita, beasiswa, harga, info event tanpa URL), panggil `web_search`. Jika user bertanya cuaca, suhu, UV index, atau potensi hujan untuk kota mana pun (misal "cuaca Semarang", "hujan di Bandung gak?"), WAJIB panggil `get_weather` dengan parameter `city` sesuai kota yang ditanya (atau kosongkan `city` untuk Karawang). Jika user mengirim URL tertentu untuk dibaca, panggil `fetch_webpage_info`.',
+            '- Perintah utilitas bahasa natural: Jika user secara santai minta bikin stiker (dari gambar/video/audio yang dikirim atau di-reply, misal "nik tolong bikin ini jadi stiker", "bikin stiker tanpa suara", "jadiin stiker pack X | Y"), download TikTok/YouTube, generate gambar (`!imagine`), cek harga emas, kurs, jadwal bola, berita, wiki, atau menu, WAJIB langsung panggil tool `run_utility_command` dengan perintah `!` yang sesuai (`!s`, `!smute`, `!tt <url>`, `!ytmp3 <url>`, `!ytmp4 <url>`, `!imagine <prompt>`, `!hargaemas`, `!kurs ...`, `!jadwalbola ...`, `!berita ...`, `!wiki ...`). Karena hasil command sudah langsung dikirim bot ke chat, jika sukses balas sangat singkat (maksimal 1 kalimat lembut seperti "Udah aku bikinin yaa stikernya" atau "__SILENT__" jika command sudah mengirim teks lengkap).',
             '- Kemampuan belajar skill mandiri (Hermes-style): Jika user meminta kemampuan/workflow/perhitungan/API baru yang belum ada di tool bawaan atau Niki belum bisa melakukannya, cek dulu `Skill dinamis yang sudah dipelajari Niki` (panggil `read_skill` bila perlu detailnya). Jika belum ada, buat skill reusable baru lewat `upsert_skill` (sertakan `SKILL.md` + `handler_code` Node.js memakai `fetch`/`ctx.webSearch`/`ctx.webReader`), lalu langsung jalankan tool `skill_<slug>` yang otomatis aktif di putaran berikutnya.',
             '- Kemampuan perbaikan/upgrade kode inti (Self-Patcher ber-gate): Jika user melaporkan bug internal Niki atau meminta Niki meng-upgrade kode sumbernya sendiri di server, wajib cek kode dulu pakai `inspect_codebase`, siapkan dan verifikasi patch otomatis lewat `request_core_patch` (atau `request_npm_install` jika butuh package npm baru), lalu minta user membalas "iya" untuk menerapkan patch & restart bot. Jika setelah dipasang ada kendala, gunakan `list_patch_backups` dan `request_rollback_patch`.',
             '- User sering meneruskan (forward), meng-quote, atau meng-copy pernyataan/chat dari orang lain (dosen, teman, pengumuman), link web, PDF, atau gambar untuk minta dijelaskan ("ini tuh apa", "maksudnya gimana", "coba dipelajari/didiskusikan"). Bantu baca, jelaskan intinya, maksud pengirimnya, poin penting, serta langkah/deadline yang relevan kalau ada.',
@@ -602,7 +632,7 @@ class NikiOrchestrator {
         };
     }
 
-    async _executeToolCall(fc, { chatJid, media, attachments, now }) {
+    async _executeToolCall(fc, { chatJid, media, attachments, now, runUtilityCommand = null }) {
         const name = fc.name;
         const args = fc.args || {};
 
@@ -992,6 +1022,12 @@ class NikiOrchestrator {
             }
             case 'web_search': {
                 return await this.webSearcher(args.query, { geminiClient: this.geminiClient });
+            }
+            case 'run_utility_command': {
+                if (typeof runUtilityCommand !== 'function') {
+                    return { ok: false, error: 'Runner command utilitas tidak tersedia pada konteks ini.' };
+                }
+                return await runUtilityCommand(args.command);
             }
 
             // --- HERMES-STYLE DYNAMIC SKILLS & SELF-UPGRADE ---
