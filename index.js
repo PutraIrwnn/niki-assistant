@@ -122,8 +122,11 @@ async function connectToWhatsApp() {
         for (const msg of incoming) {
             if (!msg || !msg.key) continue;
             const chatJid = msg.key.remoteJid;
+            if (!chatJid || chatJid === 'status@broadcast' || chatJid.endsWith('@broadcast') || chatJid.endsWith('@newsletter')) {
+                continue;
+            }
             enqueueByChat(chatJid, async () => {
-                if (chatJid) {
+                if (!msg.key.fromMe) {
                     await sock.readMessages([msg.key]);
                 }
                 await handleMessage(sock, msg);

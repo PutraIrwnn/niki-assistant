@@ -88,6 +88,9 @@ function pickMediaSource(unwrapped, msg, chatJid, quotedStanzaId) {
 
 async function handleMessage(sock, msg) {
     if (!msg?.message || !msg?.key?.remoteJid) return;
+    if (msg.key.remoteJid === 'status@broadcast' || msg.key.remoteJid.endsWith('@broadcast') || msg.key.remoteJid.endsWith('@newsletter')) {
+        return;
+    }
 
     const unwrapped = unwrapMessage(msg.message);
     if (!unwrapped) return;
