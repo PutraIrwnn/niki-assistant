@@ -6,7 +6,7 @@
 
 const { createPartFromFunctionResponse } = require('@google/genai');
 const defaultTimeUtil = require('./utils/time');
-const { getGeminiTools } = require('./ai/nikiTools');
+const { getGeminiTools, getToolDeclarations } = require('./ai/nikiTools');
 
 const { readWebpageSummary } = require('./utils/webReader');
 const { performWebSearch } = require('./utils/webSearch');
@@ -19,6 +19,8 @@ const EXPLICIT_MEDIA_REF_RE = /\b(file|pdf|dokumen|surat|lampiran|gambar|foto|sc
 const DAY_NAMES_ID = ['', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Minggu'];
 const RECENT_MEDIA_TTL_MS = 15 * 60 * 1000;
 const RECENT_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
+const GUEST_BASE_TOOLS = new Set(['get_weather', 'web_search', 'fetch_webpage_info', 'run_utility_command']);
+const GUEST_SCHEDULE_TOOLS = new Set(['get_schedule', 'list_courses']);
 
 function deriveDaypartFromTimeStr(timeStr) {
     const hour = Number(String(timeStr || '').split(':')[0]);
@@ -85,6 +87,7 @@ class NikiOrchestrator {
         weatherService = null,
         skillManagerService = null,
         selfUpgradeService = null,
+        accessControlService = null,
         timeUtil = defaultTimeUtil,
         maxToolRounds = 8,
         historyLimit = 12,
@@ -104,6 +107,7 @@ class NikiOrchestrator {
         this.weatherService = weatherService;
         this.skillManagerService = skillManagerService;
         this.selfUpgradeService = selfUpgradeService;
+        this.accessControlService = accessControlService;
         this.timeUtil = timeUtil;
         this.maxToolRounds = maxToolRounds;
         this.historyLimit = historyLimit;
@@ -159,6 +163,16 @@ class NikiOrchestrator {
         }
     }
 
+    _getAllowedGuestTools(guestProfile) {
+        const allowed = new Set(GUEST_BASE_TOOLS);
+        if (guestProfile?.canViewSchedule) {
+            for (const toolName of GUEST_SCHEDULE_TOOLS) {
+                allowed.add(toolName);
+            }
+        }
+        return allowed;
+    }
+
     async handleUserTurn({
         chatJid,
         text = '',
@@ -169,13 +183,16 @@ class NikiOrchestrator {
         mediaSummary = [],
         media = null,
         runUtilityCommand = null,
+        senderRole = 'owner',
+        guestProfile = null,
         waMessageId = null
     } = {}) {
         const now = this.timeUtil.getNowWib();
         const userText = typeof text === 'string' ? text.trim() : '';
+        const isGuest = senderRole === 'guest';
 
-        // 1. Check 2-phase confirmation gate first
-        const activePending = this.pendingRepo && typeof this.pendingRepo.findActive === 'function'
+        // 1. Check 2-phase confirmation gate first (owner only)
+        const activePending = !isGuest && this.pendingRepo && typeof this.pendingRepo.findActive === 'function'
             ? await this.pendingRepo.findActive(chatJid, now)
             : null;
 
@@ -208,7 +225,9 @@ class NikiOrchestrator {
             if (!canRead) {
                 const fileName = media.fileName || media.filename || media.originalFilename || 'dokumen.bin';
                 await this._appendHistory(chatJid, 'user', userText || `[Kirim file: ${fileName}]`, waMessageId);
-                const replyText = await this._handleUnsupportedMedia({ media, fileName, mimeType, userText });
+                const replyText = isGuest
+                    ? 'Maaf ya, untuk sementara aku cuma bisa baca file PDF, gambar, atau voice note aja.'
+                    : await this._handleUnsupportedMedia({ media, fileName, mimeType, userText });
                 await this._appendHistory(chatJid, 'model', replyText);
                 return { text: replyText };
             }
@@ -219,8 +238,10 @@ class NikiOrchestrator {
             ? await this.historyRepo.listRecent(chatJid, this.historyLimit)
             : [];
 
-        const contextSnapshot = await this._buildContextSnapshot({ now, quotedStanzaId });
-        const systemInstruction = this._buildSystemInstruction(contextSnapshot);
+        const contextSnapshot = await this._buildContextSnapshot({ now, quotedStanzaId, isGuest, guestProfile });
+        const systemInstruction = isGuest
+            ? this._buildGuestSystemInstruction(contextSnapshot, guestProfile)
+            : this._buildSystemInstruction(contextSnapshot);
 
         const contents = recentHistory.map(m => {
             const rawText = String(m.message || '');
@@ -309,12 +330,20 @@ class NikiOrchestrator {
         const attachments = [];
         let finalText = '';
 
+        const allowedGuestTools = isGuest ? this._getAllowedGuestTools(guestProfile) : null;
+
         try {
             for (let round = 0; round < this.maxToolRounds; round++) {
-                const dynamicDecls = this.skillManagerService?.getDynamicToolDeclarations
-                    ? await this.skillManagerService.getDynamicToolDeclarations()
-                    : [];
-                const tools = getGeminiTools(dynamicDecls);
+                let tools;
+                if (isGuest) {
+                    const filteredDecls = getToolDeclarations().filter(d => allowedGuestTools.has(d.name));
+                    tools = [{ functionDeclarations: filteredDecls }];
+                } else {
+                    const dynamicDecls = this.skillManagerService?.getDynamicToolDeclarations
+                        ? await this.skillManagerService.getDynamicToolDeclarations()
+                        : [];
+                    tools = getGeminiTools(dynamicDecls);
+                }
                 const turn = await this.geminiClient.generateTurn({
                     systemInstruction,
                     contents,
@@ -339,7 +368,15 @@ class NikiOrchestrator {
                 for (const fc of functionCalls) {
                     let toolOutput;
                     try {
-                        toolOutput = await this._executeToolCall(fc, { chatJid, media, attachments, now, runUtilityCommand });
+                        toolOutput = await this._executeToolCall(fc, {
+                            chatJid,
+                            media,
+                            attachments,
+                            now,
+                            runUtilityCommand,
+                            senderRole: isGuest ? 'guest' : 'owner',
+                            guestProfile
+                        });
                     } catch (err) {
                         toolOutput = { error: err.message || 'Tool execution failed' };
                     }
@@ -408,7 +445,7 @@ class NikiOrchestrator {
         return `Oke, ${savedInfo} udah aku simpen ya biar nanti gampang dicari lagi.${matchedCourse ? ` Aku taruh di folder ${matchedCourse.name}.` : ' Ini untuk mata kuliah apa ya?'}`;
     }
 
-    async _buildContextSnapshot({ now, quotedStanzaId }) {
+    async _buildContextSnapshot({ now, quotedStanzaId, isGuest = false, guestProfile = null }) {
         const todayStr = this.timeUtil.formatDateWib(now);
         const timeStr = this.timeUtil.formatTimeWib(now);
         const dayNum = this.timeUtil.getDayOfWeekWib(now);
@@ -419,6 +456,25 @@ class NikiOrchestrator {
         const weekCalendar = typeof this.timeUtil?.buildWeekCalendarWib === 'function'
             ? this.timeUtil.buildWeekCalendarWib(now)
             : null;
+
+        if (isGuest) {
+            const todaySchedule = guestProfile?.canViewSchedule && this.courseService?.getEffectiveScheduleForDate
+                ? await this.courseService.getEffectiveScheduleForDate(todayStr).catch(() => [])
+                : [];
+            return {
+                todayStr,
+                timeStr,
+                dayName,
+                daypart,
+                weekCalendar,
+                todaySchedule,
+                upcomingTasks: [],
+                upcomingReminders: [],
+                memories: [],
+                quotedReminder: null,
+                learnedSkills: []
+            };
+        }
 
         const [todaySchedule, upcomingTasks, upcomingReminders, memories, quotedReminder, learnedSkills] = await Promise.all([
             this.courseService?.getEffectiveScheduleForDate
@@ -456,6 +512,25 @@ class NikiOrchestrator {
         };
     }
 
+    _buildGuestSystemInstruction(ctx, guestProfile) {
+        const guestName = guestProfile?.name || 'kamu';
+        const canSchedule = Boolean(guestProfile?.canViewSchedule);
+        return [
+            `Kamu Niki, asisten AI cewek yang soft-spoken, lembut, ramah, dan hangat di WhatsApp. Saat ini kamu sedang ngobrol dengan ${guestName}, tamu/partner yang sudah diberi izin akses Mode Partner oleh owner.`,
+            `Waktu sekarang (WIB): ${ctx.dayName}, ${ctx.todayStr} pukul ${ctx.timeStr} WIB (${ctx.daypart}).`,
+            ctx.weekCalendar?.thisWeekLine ? `Kalender minggu ini (Senin-Minggu WIB): ${ctx.weekCalendar.thisWeekLine}` : '',
+            ctx.weekCalendar?.nextWeekLine ? `Kalender minggu depan (Senin-Minggu WIB): ${ctx.weekCalendar.nextWeekLine}` : '',
+            canSchedule ? `Jadwal kuliah owner hari ini (read-only): ${JSON.stringify(ctx.todaySchedule || [])}` : '',
+            'Aturan Mode Partner / Guest:',
+            `- Sapa dan panggil lawan bicara dengan akrab dan sopan (panggil dirimu "aku", panggil user "${guestName}" atau "kamu").`,
+            '- Kamu bisa bantu ngobrol, jawab pertanyaan umum, baca PDF/gambar/voice note yang dikirim di chat ini, cek cuaca kota mana pun (`get_weather`), cari info web (`web_search`), baca link (`fetch_webpage_info`), dan jalankan perintah utilitas bahasa natural (`run_utility_command`: bikin stiker `!s`/`!smute`, download TikTok/YouTube, `!imagine`, berita, kurs, harga emas, wiki).',
+            canSchedule
+                ? '- Kamu diizinkan melihat jadwal kuliah owner secara read-only lewat `get_schedule` atau `list_courses`, tapi DILARANG mengubahnya.'
+                : '- Data pribadi owner (jadwal kuliah, tugas, catatan, pengeluaran, memori, file materi vault) serta perubahan kode server bersifat privat — jika ditanya atau diminta ubah, tolak dengan lembut dan sopan.',
+            '- DILARANG pakai tanda bintang (*teks* / **teks**), garis bawah (_teks_), atau backtick (`). Tulis teks polos saja seperti chat WA biasa.'
+        ].filter(Boolean).join('\n');
+    }
+
     _buildSystemInstruction(ctx) {
         return [
             'Kamu Niki, asisten pribadi cewek yang soft-spoken, lembut, perhatian, hangat, dan akrab sama user di WhatsApp. Gaya ngobrolmu natural kayak asisten pribadi beneran yang nemenin keseharian kuliahnya — halus tapi gak kaku, ramah tapi gak lebay.',
@@ -481,6 +556,7 @@ class NikiOrchestrator {
             '- Perintah utilitas bahasa natural: Jika user secara santai minta bikin stiker (dari gambar/video/audio yang dikirim atau di-reply, misal "nik tolong bikin ini jadi stiker", "bikin stiker tanpa suara", "jadiin stiker pack X | Y"), download TikTok/YouTube, generate gambar (`!imagine`), cek harga emas, kurs, jadwal bola, berita, wiki, atau menu, WAJIB langsung panggil tool `run_utility_command` dengan perintah `!` yang sesuai (`!s`, `!smute`, `!tt <url>`, `!ytmp3 <url>`, `!ytmp4 <url>`, `!imagine <prompt>`, `!hargaemas`, `!kurs ...`, `!jadwalbola ...`, `!berita ...`, `!wiki ...`). Karena hasil command sudah langsung dikirim bot ke chat, jika sukses balas sangat singkat (maksimal 1 kalimat lembut seperti "Udah aku bikinin yaa stikernya" atau "__SILENT__" jika command sudah mengirim teks lengkap).',
             '- Kemampuan belajar skill mandiri (Hermes-style): Jika user meminta kemampuan/workflow/perhitungan/API baru yang belum ada di tool bawaan atau Niki belum bisa melakukannya, cek dulu `Skill dinamis yang sudah dipelajari Niki` (panggil `read_skill` bila perlu detailnya). Jika belum ada, buat skill reusable baru lewat `upsert_skill` (sertakan `SKILL.md` + `handler_code` Node.js memakai `fetch`/`ctx.webSearch`/`ctx.webReader`), lalu langsung jalankan tool `skill_<slug>` yang otomatis aktif di putaran berikutnya.',
             '- Kemampuan perbaikan/upgrade kode inti (Self-Patcher ber-gate): Jika user melaporkan bug internal Niki atau meminta Niki meng-upgrade kode sumbernya sendiri di server, wajib cek kode dulu pakai `inspect_codebase`, siapkan dan verifikasi patch otomatis lewat `request_core_patch` (atau `request_npm_install` jika butuh package npm baru), lalu minta user membalas "iya" untuk menerapkan patch & restart bot. Jika setelah dipasang ada kendala, gunakan `list_patch_backups` dan `request_rollback_patch`.',
+            '- Manajemen akses tamu/partner: Jika user (owner) meminta memberi akses ke pacar/teman (misal "kasih akses ke pacarku 08xxx", "tambahin nomor ...", "biarin dia bisa chat kamu"), mencabut akses, atau melihat daftar yang punya akses, JANGAN menolak dengan alasan privasi — langsung panggil tool `grant_user_access`, `revoke_user_access`, atau `list_authorized_users`. Jika nomor WA belum disebutkan, tanyakan nomor WA dan nama panggilannya secara santai.',
             '- User sering meneruskan (forward), meng-quote, atau meng-copy pernyataan/chat dari orang lain (dosen, teman, pengumuman), link web, PDF, atau gambar untuk minta dijelaskan ("ini tuh apa", "maksudnya gimana", "coba dipelajari/didiskusikan"). Bantu baca, jelaskan intinya, maksud pengirimnya, poin penting, serta langkah/deadline yang relevan kalau ada.',
             '- JANGAN berasumsi file PDF, gambar, atau link yang dikirim user adalah "jadwal matkul" atau "salah kirim" kecuali isinya memang jadwal kuliah atau user sendiri yang meminta input jadwal.',
             '- Kalau ada URL (http/https) di pesan user dan user minta dipelajari/dijelaskan, panggil tool `fetch_webpage_info` terlebih dulu. Kalau halaman gagal diakses atau kosong (butuh login / JS-only), sampaikan dengan lembut dan tawarkan bantu jelaskan kalau user kirim teks atau screenshot-nya.',
@@ -632,9 +708,13 @@ class NikiOrchestrator {
         };
     }
 
-    async _executeToolCall(fc, { chatJid, media, attachments, now, runUtilityCommand = null }) {
+    async _executeToolCall(fc, { chatJid, media, attachments, now, runUtilityCommand = null, senderRole = 'owner', guestProfile = null }) {
         const name = fc.name;
         const args = fc.args || {};
+
+        if (senderRole !== 'owner' && !this._getAllowedGuestTools(guestProfile).has(name)) {
+            return { ok: false, error: 'Akses ditolak: fitur ini khusus untuk owner.' };
+        }
 
         switch (name) {
             // --- READS ---
@@ -1112,6 +1192,40 @@ class NikiOrchestrator {
                 const payload = { backup_id: args.backup_id || null };
                 const summary = args.reason || `Rollback kode ke backup ${args.backup_id || 'terbaru'}`;
                 return await this._createPendingAction(chatJid, 'rollback_patch', payload, summary, 10);
+            }
+            case 'grant_user_access': {
+                if (senderRole !== 'owner') {
+                    return { ok: false, error: 'Akses ditolak: hanya owner yang dapat memberi izin akses.' };
+                }
+                if (!this.accessControlService?.grantAccess) {
+                    return { error: 'AccessControlService tidak tersedia.' };
+                }
+                return await this.accessControlService.grantAccess({
+                    phone: args.phone,
+                    name: args.name || 'Tamu',
+                    canViewSchedule: Boolean(args.can_view_schedule)
+                });
+            }
+            case 'revoke_user_access': {
+                if (senderRole !== 'owner') {
+                    return { ok: false, error: 'Akses ditolak: hanya owner yang dapat mencabut akses.' };
+                }
+                if (!this.accessControlService?.revokeAccess) {
+                    return { error: 'AccessControlService tidak tersedia.' };
+                }
+                return await this.accessControlService.revokeAccess({
+                    phone: args.phone ?? null,
+                    name: args.name ?? null
+                });
+            }
+            case 'list_authorized_users': {
+                if (senderRole !== 'owner') {
+                    return { ok: false, error: 'Akses ditolak: hanya owner yang dapat melihat daftar akses.' };
+                }
+                if (!this.accessControlService?.listUsers) {
+                    return { users: [] };
+                }
+                return { users: await this.accessControlService.listUsers() };
             }
             default: {
                 if (name.startsWith('skill_') && this.skillManagerService?.executeSkillTool) {

@@ -28,6 +28,7 @@ const ExpenseService = require('./services/ExpenseService');
 const WeatherService = require('./services/WeatherService');
 const SkillManagerService = require('./services/SkillManagerService');
 const SelfUpgradeService = require('./services/SelfUpgradeService');
+const AccessControlService = require('./services/AccessControlService');
 
 const GeminiClient = require('./ai/GeminiClient');
 const NikiOrchestrator = require('./NikiOrchestrator');
@@ -37,6 +38,7 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
     const storageDir = env.STORAGE_DIR || path.resolve(process.cwd(), 'storage', 'materials');
     const skillsDir = env.SKILLS_DIR || path.resolve(process.cwd(), 'storage', 'skills');
     const backupsDir = env.BACKUPS_DIR || path.resolve(process.cwd(), 'storage', 'backups');
+    const accessListPath = env.ACCESS_LIST_PATH || path.resolve(process.cwd(), 'storage', 'access_list.json');
     const isTestEnv = env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT);
     const portalUrl = env.PORTAL_ABSEN_URL || 'https://sipt2.ubpkarawang.ac.id/apps';
     const rawOwner = env.OWNER_JID || env.ASSISTANT_OWNER_JID || '';
@@ -95,6 +97,11 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
         pm2AppName: env.PM2_APP_NAME || 'niki'
     });
 
+    const accessControlService = overrides.accessControlService || new AccessControlService({
+        filePath: accessListPath
+    });
+    accessControlService.ensureLoaded().catch(() => {});
+
     const orchestrator = new NikiOrchestrator({
         geminiClient,
         pendingRepo,
@@ -109,7 +116,8 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
         expenseService,
         weatherService,
         skillManagerService,
-        selfUpgradeService
+        selfUpgradeService,
+        accessControlService
     });
 
     const nikiScheduler = new NikiScheduler({
@@ -126,6 +134,9 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
         async hasActivePending(chatJid) {
             return orchestrator.hasActivePending(chatJid);
         },
+        async resolveGuest(msg) {
+            return accessControlService.resolveGuestForMessage(msg);
+        },
         async handleIncoming(sock, msg, ctx = {}) {
             const chatJid = ctx.chatJid || msg?.key?.remoteJid;
             return orchestrator.handleUserTurn({
@@ -138,6 +149,8 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
                 mediaSummary: Array.isArray(ctx.mediaSummary) ? ctx.mediaSummary : [],
                 media: ctx.media || null,
                 runUtilityCommand: typeof ctx.runUtilityCommand === 'function' ? ctx.runUtilityCommand : null,
+                senderRole: ctx.senderRole || 'owner',
+                guestProfile: ctx.guestProfile || null,
                 waMessageId: msg?.key?.id || null
             });
         }
@@ -148,7 +161,8 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
         nikiScheduler,
         orchestrator,
         skillManagerService,
-        selfUpgradeService
+        selfUpgradeService,
+        accessControlService
     };
 }
 

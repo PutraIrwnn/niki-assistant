@@ -72,6 +72,22 @@ function isOwnerMessage(msg, ownerJidEnv) {
     return isOwnerDm(msg, ownerJidEnv) || isOwnerGroupMessage(msg, ownerJidEnv);
 }
 
+function extractSenderPhones(msg) {
+    if (!msg?.key || msg.key.fromMe) {
+        return [];
+    }
+    const remoteJid = msg.key.remoteJid;
+    if (!remoteJid || remoteJid === 'status@broadcast' || remoteJid.endsWith('@broadcast') || remoteJid.endsWith('@newsletter')) {
+        return [];
+    }
+
+    const rawCandidates = remoteJid.endsWith('@g.us')
+        ? [msg.key.participant, msg.key.participantAlt, msg.key.senderPn, msg.participant]
+        : [msg.key.remoteJid, msg.key.remoteJidAlt, msg.key.senderPn];
+
+    return Array.from(new Set(rawCandidates.map(normalizePhone).filter(Boolean)));
+}
+
 function normalizeJidUserPart(jid) {
     if (!jid) return '';
     return String(jid).split('@')[0].split(':')[0].trim().toLowerCase();
@@ -113,5 +129,6 @@ module.exports = {
     isOwnerDm,
     isOwnerGroupMessage,
     isOwnerMessage,
+    extractSenderPhones,
     isGroupNikiTrigger
 };

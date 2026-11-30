@@ -689,6 +689,40 @@ const TOOL_DECLARATIONS = [
                 reason: { type: 'string' }
             }
         }
+    },
+
+    // --- OWNER ACCESS MANAGEMENT (GUEST/PARTNER WHITELIST) ---
+    {
+        name: 'grant_user_access',
+        description: 'Berikan izin akses Mode Guest/Partner kepada nomor WhatsApp tertentu (misal pacar atau teman dekat) agar bisa ngobrol dengan Niki (khusus Owner). Data pribadi owner tetap aman.',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                phone: { type: 'string', description: 'Nomor WhatsApp tamu/partner (contoh: 08123456789 atau 628123456789).' },
+                name: { type: 'string', description: 'Nama panggilan tamu/partner (default: Tamu).' },
+                can_view_schedule: { type: 'boolean', description: 'True jika boleh melihat jadwal kuliah owner (read-only), default false.' }
+            },
+            required: ['phone']
+        }
+    },
+    {
+        name: 'revoke_user_access',
+        description: 'Cabut izin akses Mode Guest/Partner dari daftar akses Niki (khusus Owner).',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                phone: { type: 'string', description: 'Nomor WhatsApp yang akan dicabut aksesnya.' },
+                name: { type: 'string', description: 'Atau nama panggilan tamu jika nomor tidak disebut.' }
+            }
+        }
+    },
+    {
+        name: 'list_authorized_users',
+        description: 'Lihat daftar nomor tamu/partner yang saat ini diberi akses chat ke Niki (khusus Owner).',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {}
+        }
     }
 ];
 

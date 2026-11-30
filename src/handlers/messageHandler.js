@@ -176,9 +176,15 @@ async function handleMessage(sock, msg) {
     const ownerJidConfig = process.env.OWNER_JID || process.env.ASSISTANT_OWNER_JID;
     const ownerDm = isOwnerDm(msg, ownerJidConfig);
     const ownerGroup = isOwnerGroupMessage(msg, ownerJidConfig);
+    let guestProfile = null;
+    if (nikiAssistant && !ownerDm && !ownerGroup && typeof nikiAssistant.resolveGuest === 'function') {
+        guestProfile = await nikiAssistant.resolveGuest(msg).catch(() => null);
+    }
+    const guestDm = Boolean(guestProfile && !isGroup);
+    const guestGroup = Boolean(guestProfile && isGroup);
     const hasDirectMedia = Boolean(unwrapped.imageMessage || unwrapped.documentMessage || unwrapped.audioMessage);
 
-    if (!messageText && !(ownerDm && nikiAssistant && hasDirectMedia)) return;
+    if (!messageText && !((ownerDm || guestDm) && nikiAssistant && hasDirectMedia)) return;
 
     if (msg.key.fromMe) {
         logChat('Niki', isGroup, messageText, true);
@@ -223,20 +229,23 @@ async function handleMessage(sock, msg) {
         }
     }
 
-    // --- Niki Personal Assistant (Owner DM, or Owner in Group when triggered) ---
-    let allowOwnerGroupNiki = false;
-    if (nikiAssistant && ownerGroup && !isCommand) {
-        allowOwnerGroupNiki = isGroupNikiTrigger({
+    // --- Niki Personal Assistant (Owner or whitelisted Guest in DM, or Group when triggered) ---
+    const isAllowedDm = ownerDm || guestDm;
+    const isAllowedGroup = ownerGroup || guestGroup;
+    let allowGroupNiki = false;
+    if (nikiAssistant && isAllowedGroup && !isCommand) {
+        allowGroupNiki = isGroupNikiTrigger({
             text: messageText,
             contextInfo,
             botUser: sock?.user
         });
-        if (!allowOwnerGroupNiki && typeof nikiAssistant.hasActivePending === 'function') {
-            allowOwnerGroupNiki = await nikiAssistant.hasActivePending(chatJid).catch(() => false);
+        if (!allowGroupNiki && ownerGroup && typeof nikiAssistant.hasActivePending === 'function') {
+            allowGroupNiki = await nikiAssistant.hasActivePending(chatJid).catch(() => false);
         }
     }
 
-    if (nikiAssistant && (ownerDm || allowOwnerGroupNiki) && !isCommand) {
+    if (nikiAssistant && (isAllowedDm || allowGroupNiki) && !isCommand) {
+        const senderRole = (ownerDm || ownerGroup) ? 'owner' : 'guest';
         const { quotedStanzaId, quotedText, isForwarded } = extractNikiContext(contextInfo);
         const mediaSummary = describeAvailableMedia(unwrapped, contextInfo);
 
@@ -280,6 +289,8 @@ async function handleMessage(sock, msg) {
                 isGroup,
                 mediaSummary,
                 media,
+                senderRole,
+                guestProfile,
                 runUtilityCommand: (commandText) => executeUtilityCommand(sock, msg, chatJid, senderJid, commandText)
             });
             if (reply) {
