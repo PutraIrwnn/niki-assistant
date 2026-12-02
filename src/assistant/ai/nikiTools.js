@@ -723,6 +723,48 @@ const TOOL_DECLARATIONS = [
             type: 'object',
             properties: {}
         }
+    },
+
+    // --- PRIMARY WHATSAPP PASSIVE INBOX MONITOR (OWNER ONLY) ---
+    {
+        name: 'list_inbox_captures',
+        description: 'Lihat daftar pesan penting/tugas/agenda yang tertangkap oleh pemantau pasif WA utama milik owner.',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                status: { type: 'string', enum: ['all', 'pending', 'saved', 'dismissed'], description: 'Filter status tangkapan (default all).' },
+                limit: { type: 'integer', description: 'Jumlah maksimal item terbaru (default 10).' }
+            }
+        }
+    },
+    {
+        name: 'save_inbox_capture',
+        description: 'Simpan pesan penting yang tertangkap dari WA utama menjadi tugas, pengingat, atau catatan di Niki.',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                capture_id: { type: 'string', description: 'ID item tangkapan (kosongkan untuk item pending terbaru).' },
+                save_as: { type: 'string', enum: ['task', 'reminder', 'note'], description: 'Jenis penyimpanan (opsional, default sesuai deteksi).' },
+                title: { type: 'string', description: 'Judul kustom (opsional).' },
+                deadline_at: { type: 'string', description: 'Deadline/waktu acara YYYY-MM-DD HH:mm WIB (opsional).' },
+                remind_at: { type: 'string', description: 'Waktu pengingat YYYY-MM-DD HH:mm WIB jika disimpan sebagai reminder (opsional).' }
+            }
+        }
+    },
+    {
+        name: 'configure_primary_watcher',
+        description: 'Atur atau cek status pemantau pasif WA utama (pause/resume, kecualikan grup/kontak tertentu, atau pantau chat tertentu saja).',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                action: {
+                    type: 'string',
+                    enum: ['status', 'pause', 'resume', 'ignore_chat', 'unignore_chat', 'watch_only_chat', 'watch_all']
+                },
+                chat_name: { type: 'string', description: 'Nama grup/kontak atau JID untuk ignore/watch_only.' }
+            },
+            required: ['action']
+        }
     }
 ];
 

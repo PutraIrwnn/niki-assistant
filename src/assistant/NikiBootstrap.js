@@ -29,6 +29,7 @@ const WeatherService = require('./services/WeatherService');
 const SkillManagerService = require('./services/SkillManagerService');
 const SelfUpgradeService = require('./services/SelfUpgradeService');
 const AccessControlService = require('./services/AccessControlService');
+const PrimaryInboxMonitorService = require('./services/PrimaryInboxMonitorService');
 
 const GeminiClient = require('./ai/GeminiClient');
 const NikiOrchestrator = require('./NikiOrchestrator');
@@ -39,6 +40,7 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
     const skillsDir = env.SKILLS_DIR || path.resolve(process.cwd(), 'storage', 'skills');
     const backupsDir = env.BACKUPS_DIR || path.resolve(process.cwd(), 'storage', 'backups');
     const accessListPath = env.ACCESS_LIST_PATH || path.resolve(process.cwd(), 'storage', 'access_list.json');
+    const primaryInboxPath = env.PRIMARY_INBOX_PATH || path.resolve(process.cwd(), 'storage', 'primary_inbox.json');
     const isTestEnv = env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT);
     const portalUrl = env.PORTAL_ABSEN_URL || 'https://sipt2.ubpkarawang.ac.id/apps';
     const rawOwner = env.OWNER_JID || env.ASSISTANT_OWNER_JID || '';
@@ -102,6 +104,17 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
     });
     accessControlService.ensureLoaded().catch(() => {});
 
+    const primaryInboxMonitor = overrides.primaryInboxMonitor || new PrimaryInboxMonitorService({
+        filePath: primaryInboxPath,
+        geminiClient,
+        pendingRepo,
+        taskService,
+        reminderService,
+        noteService,
+        ownerJid
+    });
+    primaryInboxMonitor.ensureLoaded().catch(() => {});
+
     const orchestrator = new NikiOrchestrator({
         geminiClient,
         pendingRepo,
@@ -117,7 +130,8 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
         weatherService,
         skillManagerService,
         selfUpgradeService,
-        accessControlService
+        accessControlService,
+        primaryInboxMonitor
     });
 
     const nikiScheduler = new NikiScheduler({
@@ -162,7 +176,8 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
         orchestrator,
         skillManagerService,
         selfUpgradeService,
-        accessControlService
+        accessControlService,
+        primaryInboxMonitor
     };
 }
 

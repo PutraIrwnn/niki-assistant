@@ -88,6 +88,7 @@ class NikiOrchestrator {
         skillManagerService = null,
         selfUpgradeService = null,
         accessControlService = null,
+        primaryInboxMonitor = null,
         timeUtil = defaultTimeUtil,
         maxToolRounds = 8,
         historyLimit = 12,
@@ -108,6 +109,7 @@ class NikiOrchestrator {
         this.skillManagerService = skillManagerService;
         this.selfUpgradeService = selfUpgradeService;
         this.accessControlService = accessControlService;
+        this.primaryInboxMonitor = primaryInboxMonitor;
         this.timeUtil = timeUtil;
         this.maxToolRounds = maxToolRounds;
         this.historyLimit = historyLimit;
@@ -557,6 +559,7 @@ class NikiOrchestrator {
             '- Kemampuan belajar skill mandiri (Hermes-style): Jika user meminta kemampuan/workflow/perhitungan/API baru yang belum ada di tool bawaan atau Niki belum bisa melakukannya, cek dulu `Skill dinamis yang sudah dipelajari Niki` (panggil `read_skill` bila perlu detailnya). Jika belum ada, buat skill reusable baru lewat `upsert_skill` (sertakan `SKILL.md` + `handler_code` Node.js memakai `fetch`/`ctx.webSearch`/`ctx.webReader`), lalu langsung jalankan tool `skill_<slug>` yang otomatis aktif di putaran berikutnya.',
             '- Kemampuan perbaikan/upgrade kode inti (Self-Patcher ber-gate): Jika user melaporkan bug internal Niki atau meminta Niki meng-upgrade kode sumbernya sendiri di server, wajib cek kode dulu pakai `inspect_codebase`, siapkan dan verifikasi patch otomatis lewat `request_core_patch` (atau `request_npm_install` jika butuh package npm baru), lalu minta user membalas "iya" untuk menerapkan patch & restart bot. Jika setelah dipasang ada kendala, gunakan `list_patch_backups` dan `request_rollback_patch`.',
             '- Manajemen akses tamu/partner: Jika user (owner) meminta memberi akses ke pacar/teman (misal "kasih akses ke pacarku 08xxx", "tambahin nomor ...", "biarin dia bisa chat kamu"), mencabut akses, atau melihat daftar yang punya akses, JANGAN menolak dengan alasan privasi — langsung panggil tool `grant_user_access`, `revoke_user_access`, atau `list_authorized_users`. Jika nomor WA belum disebutkan, tanyakan nomor WA dan nama panggilannya secara santai.',
+            '- Pemantau pasif WA utama: Jika user menanyakan chat penting/tugas yang masuk di WA utamanya, ingin menyimpan tangkapan WA utama menjadi tugas/pengingat/catatan, atau mengatur grup/kontak yang dipantau/diabaikan, gunakan `list_inbox_captures`, `save_inbox_capture`, atau `configure_primary_watcher`.',
             '- User sering meneruskan (forward), meng-quote, atau meng-copy pernyataan/chat dari orang lain (dosen, teman, pengumuman), link web, PDF, atau gambar untuk minta dijelaskan ("ini tuh apa", "maksudnya gimana", "coba dipelajari/didiskusikan"). Bantu baca, jelaskan intinya, maksud pengirimnya, poin penting, serta langkah/deadline yang relevan kalau ada.',
             '- JANGAN berasumsi file PDF, gambar, atau link yang dikirim user adalah "jadwal matkul" atau "salah kirim" kecuali isinya memang jadwal kuliah atau user sendiri yang meminta input jadwal.',
             '- Kalau ada URL (http/https) di pesan user dan user minta dipelajari/dijelaskan, panggil tool `fetch_webpage_info` terlebih dulu. Kalau halaman gagal diakses atau kosong (butuh login / JS-only), sampaikan dengan lembut dan tawarkan bantu jelaskan kalau user kirim teks atau screenshot-nya.',
@@ -675,6 +678,18 @@ class NikiOrchestrator {
                     ? ' Bot lagi aku restart otomatis bentar ke versi sebelumnya.'
                     : '';
                 return `Oke, kode berhasil di-rollback ke backup ${res.backupId} (${res.restoredFiles.join(', ')}).${restartNote}`;
+            }
+            case 'save_inbox_item': {
+                if (!this.primaryInboxMonitor?.saveCapturedItem) {
+                    throw new Error('PrimaryInboxMonitorService tidak tersedia');
+                }
+                const saved = await this.primaryInboxMonitor.saveCapturedItem({
+                    captureId: payload.capture_id || null
+                });
+                const kindLabel = saved.savedAs === 'task'
+                    ? 'tugas'
+                    : (saved.savedAs === 'reminder' ? 'pengingat' : 'catatan');
+                return `Siap, info dari WA utama (${saved.item.title}) udah aku simpen ke ${kindLabel} kamu ya.`;
             }
             default:
                 throw new Error(`Unknown pending action type: ${pending.action_type}`);
@@ -1226,6 +1241,47 @@ class NikiOrchestrator {
                     return { users: [] };
                 }
                 return { users: await this.accessControlService.listUsers() };
+            }
+            case 'list_inbox_captures': {
+                if (senderRole !== 'owner') {
+                    return { ok: false, error: 'Akses ditolak: hanya owner yang dapat melihat tangkapan WA utama.' };
+                }
+                if (!this.primaryInboxMonitor?.listCaptures) {
+                    return { captures: [] };
+                }
+                return {
+                    captures: await this.primaryInboxMonitor.listCaptures({
+                        status: args.status || 'all',
+                        limit: args.limit || 10
+                    })
+                };
+            }
+            case 'save_inbox_capture': {
+                if (senderRole !== 'owner') {
+                    return { ok: false, error: 'Akses ditolak: hanya owner yang dapat menyimpan tangkapan WA utama.' };
+                }
+                if (!this.primaryInboxMonitor?.saveCapturedItem) {
+                    return { error: 'PrimaryInboxMonitorService tidak tersedia.' };
+                }
+                return await this.primaryInboxMonitor.saveCapturedItem({
+                    captureId: args.capture_id || null,
+                    saveAs: args.save_as || null,
+                    title: args.title || null,
+                    deadlineAt: args.deadline_at || null,
+                    remindAt: args.remind_at || null
+                });
+            }
+            case 'configure_primary_watcher': {
+                if (senderRole !== 'owner') {
+                    return { ok: false, error: 'Akses ditolak: hanya owner yang dapat mengatur pemantau WA utama.' };
+                }
+                if (!this.primaryInboxMonitor?.configure) {
+                    return { error: 'PrimaryInboxMonitorService tidak tersedia.' };
+                }
+                return await this.primaryInboxMonitor.configure({
+                    action: args.action || 'status',
+                    chat_name: args.chat_name || ''
+                });
             }
             default: {
                 if (name.startsWith('skill_') && this.skillManagerService?.executeSkillTool) {

@@ -1,0 +1,298 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('path');
+
+const PrimaryInboxMonitorService = require('../../src/assistant/services/PrimaryInboxMonitorService');
+const { createPrimaryUpsertHandler, startPrimaryWatcher, formatPairingCode } = require('../../src/assistant/watcher/primaryWatcher');
+const NikiOrchestrator = require('../../src/assistant/NikiOrchestrator');
+
+test('PrimaryInboxMonitorService pre-filters chit-chat, classifies actionable messages, notifies owner, deduplicates, and confirms save via iya', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'niki-inb-'));
+    const inboxFile = path.join(tmpDir, 'primary_inbox.json');
+
+    try {
+        let geminiCalls = 0;
+        let activePending = null;
+        let createdTask = null;
+        const sentNotifs = [];
+
+        const pendingRepo = {
+            async findActive() { return activePending && activePending.status === 'pending' ? activePending : null; },
+            async create(data) {
+                activePending = { id: 91, status: 'pending', ...data };
+                return activePending;
+            },
+            async resolve(_id, status) {
+                if (activePending) activePending.status = status;
+            }
+        };
+
+        const monitor = new PrimaryInboxMonitorService({
+            filePath: inboxFile,
+            ownerJid: '628123456789@s.whatsapp.net',
+            geminiClient: {
+                async generateTurn({ contents }) {
+                    geminiCalls++;
+                    const text = contents[0].parts[0].text;
+                    if (text.includes('promo diskon')) {
+                        return { text: JSON.stringify({ is_actionable: false, kind: 'none' }) };
+                    }
+                    return {
+                        text: '```json\n' + JSON.stringify({
+                            is_actionable: true,
+                            kind: 'task',
+                            title: 'Laporan Praktikum Jarkom',
+                            deadline_at: '2026-12-03 23:59',
+                            remind_at: null,
+                            summary: 'Pak Budi minta laporan dikumpulkan besok sebelum 23:59'
+                        }) + '\n```'
+                    };
+                }
+            },
+            pendingRepo,
+            taskService: {
+                async getUpcomingTasks() { return []; },
+                async createTask(data) {
+                    createdTask = data;
+                    return { id: 501, ...data };
+                }
+            },
+            noteService: { async addNote(n) { return { id: 1, ...n }; } }
+        });
+
+        monitor.setBotSocket({
+            async sendMessage(jid, content) {
+                sentNotifs.push({ jid, content });
+                return { key: { id: 'BOT-NOTIF-1' } };
+            }
+        });
+
+        // 1. Short/casual chit-chat skipped before Gemini
+        const casualRes = await monitor.handlePrimaryMessage({
+            waMessageId: 'P1',
+            chatJid: '628111222333@s.whatsapp.net',
+            senderName: 'Budi',
+            text: 'wkwk gas mabar'
+        });
+        assert.equal(casualRes.captured, false);
+        assert.equal(casualRes.reason, 'prefilter_skipped');
+        assert.equal(geminiCalls, 0);
+
+        // 2. Non-actionable message even if containing a keyword
+        const nonActionable = await monitor.handlePrimaryMessage({
+            waMessageId: 'P2',
+            chatJid: '628111222333@s.whatsapp.net',
+            senderName: 'Shop',
+            text: 'jangan lupa promo diskon besar besaran hari ini!'
+        });
+        assert.equal(nonActionable.captured, false);
+        assert.equal(nonActionable.reason, 'not_actionable');
+        assert.equal(geminiCalls, 1);
+
+        // 3. Actionable task message -> saved + pending created + notified
+        const captured = await monitor.handlePrimaryMessage({
+            waMessageId: 'P3',
+            chatJid: '1203630009@g.us',
+            chatName: 'TI-24A',
+            senderName: 'Pak Budi',
+            isGroup: true,
+            text: 'Tolong dikumpulkan laporan praktikum jarkom besok jam 23:59'
+        });
+        assert.equal(captured.captured, true);
+        assert.equal(captured.notified, true);
+        assert.equal(sentNotifs.length, 1);
+        assert.match(sentNotifs[0].content.text, /Pak Budi di grup TI-24A/);
+        assert.match(sentNotifs[0].content.text, /Laporan Praktikum Jarkom/);
+        assert.equal(activePending?.action_type, 'save_inbox_item');
+
+        // 4. Duplicate message ID ignored
+        const dup = await monitor.handlePrimaryMessage({
+            waMessageId: 'P3',
+            chatJid: '1203630009@g.us',
+            chatName: 'TI-24A',
+            senderName: 'Pak Budi',
+            isGroup: true,
+            text: 'Tolong dikumpulkan laporan praktikum jarkom besok jam 23:59'
+        });
+        assert.equal(dup.captured, false);
+        assert.equal(dup.reason, 'duplicate');
+
+        // 5. Replying "iya" saves captured item into TaskService
+        const orch = new NikiOrchestrator({
+            geminiClient: { async generateTurn() { throw new Error('Should not call Gemini on iya confirmation'); } },
+            pendingRepo,
+            historyRepo: { async listRecent() { return []; }, async append() {} },
+            courseService: { async getEffectiveScheduleForDate() { return []; } },
+            taskService: { async getUpcomingTasks() { return []; } },
+            noteService: {},
+            attendanceService: {},
+            materialVaultService: {},
+            primaryInboxMonitor: monitor
+        });
+
+        const confirmReply = await orch.handleUserTurn({
+            chatJid: '628123456789@s.whatsapp.net',
+            text: 'iya'
+        });
+        assert.match(confirmReply.text, /Laporan Praktikum Jarkom/);
+        assert.equal(createdTask?.title, 'Laporan Praktikum Jarkom');
+        assert.equal(createdTask?.deadline_at, '2026-12-03 23:59');
+
+        const savedList = await monitor.listCaptures({ status: 'saved' });
+        assert.equal(savedList.length, 1);
+
+        // 6. Chat filtering (ignore / whitelist / pause)
+        await monitor.configure({ action: 'ignore_chat', chat_name: 'Keluarga' });
+        assert.equal(monitor.isChatAllowed({ chatName: 'Grup Keluarga Besar' }), false);
+        assert.equal(monitor.isChatAllowed({ chatName: 'TI-24A' }), true);
+
+        await monitor.configure({ action: 'watch_only_chat', chat_name: 'TI-24A' });
+        assert.equal(monitor.isChatAllowed({ chatName: 'Dosen Lain' }), false);
+        assert.equal(monitor.isChatAllowed({ chatName: 'TI-24A' }), true);
+
+        await monitor.configure({ action: 'pause' });
+        assert.equal(monitor.isChatAllowed({ chatName: 'TI-24A' }), false);
+        await monitor.configure({ action: 'resume' });
+        await monitor.configure({ action: 'watch_all' });
+        assert.equal(monitor.isChatAllowed({ chatName: 'Dosen Lain' }), true);
+    } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+});
+
+test('primaryWatcher strictly stays passive, guards against bot self-loops, and formats pairing code', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'niki-pw-'));
+    try {
+        assert.equal(formatPairingCode('abcd1234'), 'ABCD-1234');
+
+        const monitor = new PrimaryInboxMonitorService({
+            filePath: path.join(tmpDir, 'primary_inbox.json')
+        });
+        const forwarded = [];
+        monitor.handlePrimaryMessage = async (evt) => {
+            forwarded.push(evt);
+            return { captured: false };
+        };
+
+        const botSock = { user: { id: '628555000111:2@s.whatsapp.net', lid: '77665544@lid' } };
+        const handler = createPrimaryUpsertHandler({
+            primaryInboxMonitor: monitor,
+            botSock,
+            resolveGroupSubject: async () => 'Kelas TI'
+        });
+
+        // Ignored: non-notify history sync
+        await handler({
+            type: 'append',
+            messages: [{ key: { remoteJid: '628111@s.whatsapp.net', id: 'A1', fromMe: false }, message: { conversation: 'tugas besok' } }]
+        });
+        // Ignored: fromMe, status@broadcast, and message from botSock itself
+        await handler({
+            type: 'notify',
+            messages: [
+                { key: { remoteJid: '628111@s.whatsapp.net', id: 'A2', fromMe: true }, message: { conversation: 'tugas besok' } },
+                { key: { remoteJid: 'status@broadcast', id: 'A3', fromMe: false }, message: { conversation: 'tugas besok' } },
+                { key: { remoteJid: '628555000111@s.whatsapp.net', id: 'A4', fromMe: false }, message: { conversation: 'ada tugas dari pak budi' } },
+                { key: { remoteJid: '12036301@g.us', participant: '77665544@lid', id: 'A5', fromMe: false }, message: { conversation: 'ada tugas' } }
+            ]
+        });
+        assert.equal(forwarded.length, 0);
+
+        // Accepted: real group message wrapped in ephemeralMessage
+        await handler({
+            type: 'notify',
+            messages: [{
+                key: { remoteJid: '12036301@g.us', participant: '628999111222@s.whatsapp.net', id: 'A6', fromMe: false },
+                pushName: 'Ketua Kelas',
+                message: {
+                    ephemeralMessage: {
+                        message: { conversation: 'Besok dikumpulkan tugas basis data jam 10' }
+                    }
+                }
+            }]
+        });
+        assert.equal(forwarded.length, 1);
+        assert.equal(forwarded[0].chatName, 'Kelas TI');
+        assert.equal(forwarded[0].senderName, 'Ketua Kelas');
+
+        // Verify startPrimaryWatcher never calls readMessages or sendMessage on primarySock
+        let primarySendCalled = false;
+        let primaryReadCalled = false;
+        const handlers = new Map();
+        const fakePrimarySock = {
+            ev: {
+                on(evt, fn) { handlers.set(evt, fn); }
+            },
+            async sendMessage() { primarySendCalled = true; },
+            async readMessages() { primaryReadCalled = true; }
+        };
+
+        const watcher = await startPrimaryWatcher({
+            primaryInboxMonitor: monitor,
+            botSock,
+            ownerJid: '628123456789@s.whatsapp.net',
+            env: { PRIMARY_AUTH_MODE: 'qr' },
+            makeWASocketImpl: () => fakePrimarySock,
+            useMultiFileAuthStateImpl: async () => ({ state: { creds: { registered: true } }, saveCreds: async () => {} }),
+            fetchLatestBaileysVersionImpl: async () => ({ version: [2, 3000, 1] })
+        });
+
+        handlers.get('connection.update')({ connection: 'open' });
+        assert.equal(monitor.connectionState, 'connected');
+        assert.equal(primarySendCalled, false);
+        assert.equal(primaryReadCalled, false);
+        watcher.stop();
+    } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+});
+
+test('Guest role cannot view or call primary inbox monitor tools', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'niki-inb-guest-'));
+    try {
+        const monitor = new PrimaryInboxMonitorService({
+            filePath: path.join(tmpDir, 'primary_inbox.json')
+        });
+        let seenTools = [];
+        let round = 0;
+
+        const orch = new NikiOrchestrator({
+            geminiClient: {
+                async generateTurn({ tools }) {
+                    round++;
+                    seenTools = tools[0].functionDeclarations.map(d => d.name);
+                    if (round === 1) {
+                        return {
+                            functionCalls: [{ name: 'list_inbox_captures', args: {} }],
+                            rawContent: { role: 'model', parts: [] }
+                        };
+                    }
+                    return { text: 'Maaf itu khusus owner ya.', functionCalls: [] };
+                }
+            },
+            pendingRepo: { async findActive() { return null; } },
+            historyRepo: { async listRecent() { return []; }, async append() {} },
+            courseService: { async getEffectiveScheduleForDate() { return []; } },
+            taskService: { async getUpcomingTasks() { return []; } },
+            noteService: {},
+            attendanceService: {},
+            materialVaultService: {},
+            primaryInboxMonitor: monitor
+        });
+
+        await orch.handleUserTurn({
+            chatJid: '6285611112222@s.whatsapp.net',
+            text: 'cek inbox wa utama owner dong',
+            senderRole: 'guest',
+            guestProfile: { name: 'Sayang', canViewSchedule: false }
+        });
+
+        assert.equal(seenTools.includes('list_inbox_captures'), false);
+        assert.equal(seenTools.includes('save_inbox_capture'), false);
+        assert.equal(seenTools.includes('configure_primary_watcher'), false);
+    } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+});

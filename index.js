@@ -11,17 +11,26 @@ const pino = require('pino');
 const pool = require('./src/config/db');
 const { handleMessage, totalCommands, setNikiAssistant } = require('./src/handlers/messageHandler');
 const { createNikiAssistant } = require('./src/assistant/NikiBootstrap');
+const { startPrimaryWatcher } = require('./src/assistant/watcher/primaryWatcher');
 
 let enginesInitialized = false;
 let nikiScheduler = null;
+let primaryInboxMonitor = null;
+let primaryWatcherStarted = false;
+let currentBotSock = null;
 let hasClearedTerminal = false;
 
 async function initAssistant() {
     if (enginesInitialized) return;
     enginesInitialized = true;
 
-    const { nikiAssistant, nikiScheduler: scheduler } = createNikiAssistant(pool, process.env);
+    const {
+        nikiAssistant,
+        nikiScheduler: scheduler,
+        primaryInboxMonitor: inboxMonitor
+    } = createNikiAssistant(pool, process.env);
     nikiScheduler = scheduler;
+    primaryInboxMonitor = inboxMonitor;
     setNikiAssistant(nikiAssistant);
 }
 
@@ -63,8 +72,12 @@ async function connectToWhatsApp() {
         }
 
         if (connection === 'close') {
+            currentBotSock = null;
             if (nikiScheduler) {
                 nikiScheduler.setSocket(null);
+            }
+            if (primaryInboxMonitor) {
+                primaryInboxMonitor.setBotSocket(null);
             }
             const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
             console.log('\n❌ Koneksi terputus! Alasan:', lastDisconnect?.error?.message || 'Unknown error');
@@ -78,9 +91,25 @@ async function connectToWhatsApp() {
                 console.log('⛔ Anda telah Log Out dari WhatsApp. Hapus folder "auth_info_baileys" dan jalankan ulang untuk scan QR baru.\n');
             }
         } else if (connection === 'open') {
+            currentBotSock = sock;
             if (nikiScheduler) {
                 nikiScheduler.setSocket(sock);
                 nikiScheduler.start();
+            }
+            if (primaryInboxMonitor) {
+                primaryInboxMonitor.setBotSocket(sock);
+                if (process.env.ENABLE_PRIMARY_WATCHER === 'true' && !primaryWatcherStarted) {
+                    primaryWatcherStarted = true;
+                    startPrimaryWatcher({
+                        primaryInboxMonitor,
+                        getBotSock: () => currentBotSock,
+                        ownerJid: nikiScheduler?.ownerJid,
+                        env: process.env
+                    }).catch((err) => {
+                        primaryWatcherStarted = false;
+                        console.error('Primary watcher startup error:', err);
+                    });
+                }
             }
 
             const cyan = '\x1b[36m';

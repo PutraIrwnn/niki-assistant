@@ -11,6 +11,7 @@ node_modules/
 
 # Auth credentials WhatsApp (SENSITIF)
 auth_info_baileys/
+auth_info_primary/
 
 # Logs
 *.log
