@@ -115,6 +115,7 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
         filePath: primaryInboxPath,
         geminiClient,
         pendingRepo,
+        historyRepo,
         taskService,
         reminderService,
         noteService,

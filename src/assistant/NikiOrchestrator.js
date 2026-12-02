@@ -214,6 +214,7 @@ class NikiOrchestrator {
         const activePending = !isGuest && this.pendingRepo && typeof this.pendingRepo.findActive === 'function'
             ? await this.pendingRepo.findActive(chatJid, now)
             : null;
+        let cancelledPendingAction = null;
 
         if (activePending) {
             if (AFFIRMATIVE_RE.test(userText) && !AFFIRMATIVE_NEGATION_RE.test(userText)) {
@@ -230,6 +231,22 @@ class NikiOrchestrator {
                 return { text: resultText };
             }
             await this.pendingRepo.resolve(activePending.id, 'cancelled');
+            let parsedPayload = activePending.payload || null;
+            if (typeof parsedPayload === 'string') {
+                try {
+                    parsedPayload = JSON.parse(parsedPayload);
+                } catch {
+                    parsedPayload = null;
+                }
+            }
+            if (activePending.action_type === 'save_inbox_item' && parsedPayload?.capture_id && this.primaryInboxMonitor?.dismissCapturedItem) {
+                await this.primaryInboxMonitor.dismissCapturedItem(parsedPayload.capture_id).catch(() => {});
+            }
+            cancelledPendingAction = {
+                actionType: activePending.action_type,
+                summary: activePending.summary || '',
+                payload: parsedPayload
+            };
         }
 
         // 2. Handle non-AI-readable media (e.g. .pptx, .docx) directly without sending binary to Gemini
@@ -323,6 +340,9 @@ class NikiOrchestrator {
         ];
         if (contextSnapshot.quotedReminder) {
             contextLines.push(`[Quoted Reminder Context: ${JSON.stringify(contextSnapshot.quotedReminder)}]`);
+        }
+        if (cancelledPendingAction) {
+            contextLines.push(`[Aksi konfirmasi pending yang barusan dilewati/ditolak user: ${JSON.stringify(cancelledPendingAction)}]`);
         }
         if (quotedText) {
             contextLines.push(`[Pesan yang di-reply user: ${JSON.stringify(quotedText)}]`);
@@ -525,7 +545,7 @@ class NikiOrchestrator {
             };
         }
 
-        const [todaySchedule, upcomingTasks, upcomingReminders, memories, quotedReminder, learnedSkills] = await Promise.all([
+        const [todaySchedule, upcomingTasks, upcomingReminders, memories, quotedReminder, learnedSkills, pendingInboxCaptures] = await Promise.all([
             this.courseService?.getEffectiveScheduleForDate
                 ? this.courseService.getEffectiveScheduleForDate(todayStr).catch(() => [])
                 : Promise.resolve([]),
@@ -543,6 +563,9 @@ class NikiOrchestrator {
                 : Promise.resolve(null),
             this.skillManagerService?.getPromptSummaries
                 ? this.skillManagerService.getPromptSummaries().catch(() => [])
+                : Promise.resolve([]),
+            this.primaryInboxMonitor?.listCaptures
+                ? this.primaryInboxMonitor.listCaptures({ status: 'pending', limit: 3 }).catch(() => [])
                 : Promise.resolve([])
         ]);
 
@@ -557,7 +580,8 @@ class NikiOrchestrator {
             upcomingReminders,
             memories,
             quotedReminder,
-            learnedSkills
+            learnedSkills,
+            pendingInboxCaptures
         };
     }
 
@@ -591,9 +615,14 @@ class NikiOrchestrator {
             `Tugas aktif 14 hari ke depan: ${JSON.stringify(ctx.upcomingTasks || [])}`,
             `Pengingat/agenda aktif mendatang: ${JSON.stringify(ctx.upcomingReminders || [])}`,
             this.skillManagerService ? `Skill dinamis yang sudah dipelajari Niki: ${JSON.stringify(ctx.learnedSkills || [])}` : '',
+            Array.isArray(ctx.pendingInboxCaptures) && ctx.pendingInboxCaptures.length > 0
+                ? `Tangkapan WA utama yang baru ditawarkan ke user (pending): ${JSON.stringify(ctx.pendingInboxCaptures.map(c => ({ id: c.id, kind: c.kind, title: c.title, sender: c.senderName, deadlineAt: c.deadlineAt })))}`
+                : '',
             ctx.quotedReminder ? `User me-reply pesan reminder ini: ${JSON.stringify(ctx.quotedReminder)}` : '',
             'Aturan penting:',
             '- Gunakan tools untuk membaca/mengubah data; jangan pernah mengarang jadwal, tugas, catatan, pengingat, pengeluaran, memori, atau isi file.',
+            '- Memori jangka panjang hanyalah referensi pasif: DILARANG mengarang detail tambahan (jam, hari, kota, acara, atau kegiatan) yang tidak tertulis eksplisit di memori atau chat aktif, dan jangan menyinggung topik memori lama secara tiba-tiba jika tidak relevan dengan pesan user sekarang.',
+            '- Jika user menolak atau mengomentari notifikasi WA utama / aksi pending yang barusan ditawarkan (misal "udah ikut jadi gaperlu dimasukin", "gak usah"), pahami langsung dari riwayat/konteks pending tersebut tanpa mengira topik lain, lalu konfirmasi singkat bahwa info tersebut gak jadi disimpan.',
             '- Selalu sesuaikan kesadaran waktu dan sapaanmu dengan waktu sekarang (' + `${ctx.timeStr} WIB - ${ctx.daypart}` + '). DILARANG menyuruh tidur, bilang "selamat malam", atau bilang "malam ini" jika waktu sekarang adalah pagi, siang, atau sore — bahkan saat user menanyakan jadwal besok.',
             '- Jika user menyebut nama hari atau minggu relatif ("hari Minggu minggu ini", "Kamis minggu ini", "Sabtu besok", "minggu depan hari Selasa", "Senin nanti") atau menanyakan tanggal suatu hari, WAJIB langsung lihat Kalender WIB di atas — JANGAN menyuruh user cek kalender sendiri. Langsung sebutkan tanggal pastinya secara natural (misal "Minggu, 22 November") dan isi tanggal YYYY-MM-DD yang tepat ke parameter tool. Jika hari pada minggu berjalan sudah lewat tapi konteksnya rencana ke depan, gunakan hari tersebut di minggu depan.',
             '- Saat user minta diingatkan urusan pribadi, agenda keluar, janji, rapat, atau hal di luar tugas kuliah (misal "ingetin gua jam 15.00 mau pergi ke coffee shop"), WAJIB panggil tool `create_reminder` agar benar-benar tersimpan di database dan dikirim otomatis oleh scheduler. Secara default pengingat dipasang 1 jam (60 menit) sebelum jam acara (contoh pergi jam 15:00 -> diingatkan jam 14:00 WIB) dan sebutkan jam pengingat yang terpasang.',

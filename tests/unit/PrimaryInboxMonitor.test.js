@@ -351,3 +351,113 @@ test('isCredsPaired and cleanUnregisteredAuthDir preserve QR-paired sessions eve
         await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
 });
+
+test('PrimaryInboxMonitor logs notifications to historyRepo and orchestrator injects cancelled pending context without hallucinating', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'niki-inbox-ctx-'));
+    try {
+        const filePath = path.join(tmpDir, 'primary_inbox.json');
+        const history = [];
+        const historyRepo = {
+            async append(entry) {
+                history.push({ ...entry, created_at: new Date() });
+            },
+            async listRecent() {
+                return history.slice(-12);
+            }
+        };
+
+        let pendingRow = null;
+        const pendingRepo = {
+            async create(data) {
+                pendingRow = { id: 99, ...data };
+                return pendingRow;
+            },
+            async findActive() {
+                return pendingRow;
+            },
+            async resolve(id, status) {
+                if (pendingRow && pendingRow.id === id) {
+                    pendingRow = { ...pendingRow, resolved: status };
+                    const resolvedCopy = pendingRow;
+                    pendingRow = null;
+                    return resolvedCopy;
+                }
+                return null;
+            }
+        };
+
+        const geminiClient = {
+            capturedTurns: [],
+            async generateTurn({ systemInstruction, contents }) {
+                geminiClient.capturedTurns.push({ systemInstruction, contents });
+                if (this.capturedTurns.length === 1) {
+                    return {
+                        text: JSON.stringify({
+                            is_actionable: true,
+                            kind: 'task',
+                            title: 'Pendaftaran KP',
+                            deadline_at: '2026-12-31 23:59',
+                            remind_at: null,
+                            summary: 'Deadline pendaftaran KP 31 Desember'
+                        })
+                    };
+                }
+                return { text: 'Oke sip, info pendaftaran KP-nya gak aku simpen ya.', functionCalls: [] };
+            }
+        };
+
+        const monitor = new PrimaryInboxMonitorService({
+            filePath,
+            geminiClient,
+            pendingRepo,
+            historyRepo,
+            ownerJid: '628123456789@s.whatsapp.net'
+        });
+        monitor.setBotSocket({
+            async sendMessage() {
+                return { key: { id: 'NOTIF_KP_1' } };
+            }
+        });
+
+        const capRes = await monitor.handlePrimaryMessage({
+            waMessageId: 'PRIMARY_KP_1',
+            chatJid: '12036301@g.us',
+            chatName: 'Info Akademik',
+            senderName: 'Admin Prodi',
+            isGroup: true,
+            text: 'Perhatian teman-teman, deadline pendaftaran KP paling lambat 31 Desember.'
+        });
+        assert.equal(capRes.captured, true);
+        assert.equal(capRes.notified, true);
+        assert.equal(history.length, 1);
+        assert.equal(history[0].role, 'model');
+        assert.match(history[0].message, /Pendaftaran KP/);
+
+        const orch = new NikiOrchestrator({
+            geminiClient,
+            pendingRepo,
+            historyRepo,
+            courseService: { async getEffectiveScheduleForDate() { return []; } },
+            taskService: { async getUpcomingTasks() { return []; } },
+            noteService: {},
+            attendanceService: {},
+            materialVaultService: {},
+            primaryInboxMonitor: monitor
+        });
+
+        const reply = await orch.handleUserTurn({
+            chatJid: '628123456789@s.whatsapp.net',
+            text: 'gua udah kp nik jadi gaperlu di masukin'
+        });
+        assert.match(reply.text, /Pendaftaran KP|gak aku simpen/i);
+        assert.equal(capRes.item.status, 'dismissed');
+
+        const orchTurn = geminiClient.capturedTurns[1];
+        const lastUserText = orchTurn.contents[orchTurn.contents.length - 1].parts[0].text;
+        assert.match(lastUserText, /Aksi konfirmasi pending yang barusan dilewati\/ditolak user/);
+        assert.match(lastUserText, /Pendaftaran KP/);
+        assert.match(orchTurn.systemInstruction, /DILARANG mengarang detail tambahan/);
+    } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+});

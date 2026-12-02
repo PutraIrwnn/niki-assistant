@@ -38,6 +38,7 @@ class PrimaryInboxMonitorService {
         filePath = path.resolve(process.cwd(), 'storage', 'primary_inbox.json'),
         geminiClient = null,
         pendingRepo = null,
+        historyRepo = null,
         taskService = null,
         reminderService = null,
         noteService = null,
@@ -48,6 +49,7 @@ class PrimaryInboxMonitorService {
         this.filePath = path.resolve(filePath);
         this.geminiClient = geminiClient;
         this.pendingRepo = pendingRepo;
+        this.historyRepo = historyRepo;
         this.taskService = taskService;
         this.reminderService = reminderService;
         this.noteService = noteService;
@@ -315,12 +317,34 @@ class PrimaryInboxMonitorService {
                 item.notifiedWaMsgId = sent?.key?.id || null;
                 notified = true;
                 await this._persist();
+                if (this.historyRepo && typeof this.historyRepo.append === 'function') {
+                    await this.historyRepo.append({
+                        chat_jid: this.ownerJid,
+                        role: 'model',
+                        message: notifText,
+                        wa_message_id: item.notifiedWaMsgId
+                    }).catch(() => {});
+                }
             } catch {
                 notified = false;
             }
         }
 
         return { captured: true, item, notified };
+    }
+
+    async dismissCapturedItem(captureId = null) {
+        await this.ensureLoaded();
+        const item = captureId
+            ? this.config.items.find(i => i.id === captureId) || null
+            : this.config.items.find(i => i.status === 'pending') || null;
+        if (!item) return { ok: false };
+        if (item.status === 'pending') {
+            item.status = 'dismissed';
+            item.dismissedAt = new Date().toISOString();
+            await this._persist();
+        }
+        return { ok: true, item };
     }
 
     _resolveDefaultDeadlineStr() {
