@@ -217,13 +217,20 @@ test('primaryWatcher strictly stays passive, guards against bot self-loops, and 
         assert.equal(forwarded[0].chatName, 'Kelas TI');
         assert.equal(forwarded[0].senderName, 'Ketua Kelas');
 
-        // Verify startPrimaryWatcher never calls readMessages or sendMessage on primarySock
+        // Verify startPrimaryWatcher uses Browsers.ubuntu('Chrome'), waits for qr before pairing code, and stays passive
         let primarySendCalled = false;
         let primaryReadCalled = false;
+        let capturedSocketConfig = null;
+        let pairingCodeCalls = 0;
         const handlers = new Map();
         const fakePrimarySock = {
             ev: {
                 on(evt, fn) { handlers.set(evt, fn); }
+            },
+            async requestPairingCode(phone) {
+                pairingCodeCalls++;
+                assert.equal(phone, '628123456789');
+                return 'ABCD1234';
             },
             async sendMessage() { primarySendCalled = true; },
             async readMessages() { primaryReadCalled = true; }
@@ -231,13 +238,28 @@ test('primaryWatcher strictly stays passive, guards against bot self-loops, and 
 
         const watcher = await startPrimaryWatcher({
             primaryInboxMonitor: monitor,
-            botSock,
+            botSock: { ...botSock, async sendMessage() {} },
             ownerJid: '628123456789@s.whatsapp.net',
-            env: { PRIMARY_AUTH_MODE: 'qr' },
-            makeWASocketImpl: () => fakePrimarySock,
-            useMultiFileAuthStateImpl: async () => ({ state: { creds: { registered: true } }, saveCreds: async () => {} }),
+            env: { PRIMARY_AUTH_MODE: 'pairing', PRIMARY_AUTH_DIR: path.join(tmpDir, 'unused_auth') },
+            makeWASocketImpl: (cfg) => {
+                capturedSocketConfig = cfg;
+                return fakePrimarySock;
+            },
+            useMultiFileAuthStateImpl: async () => ({ state: { creds: { registered: false } }, saveCreds: async () => {} }),
             fetchLatestBaileysVersionImpl: async () => ({ version: [2, 3000, 1] })
         });
+
+        assert.deepEqual(capturedSocketConfig.browser, ['Ubuntu', 'Chrome', '22.04.4']);
+
+        // Connecting alone must NOT trigger requestPairingCode prematurely
+        handlers.get('connection.update')({ connection: 'connecting' });
+        await new Promise(r => setTimeout(r, 600));
+        assert.equal(pairingCodeCalls, 0);
+
+        // Once qr arrives, requestPairingCode triggers after 500ms settle
+        handlers.get('connection.update')({ qr: 'QR_TOKEN' });
+        await new Promise(r => setTimeout(r, 650));
+        assert.equal(pairingCodeCalls, 1);
 
         handlers.get('connection.update')({ connection: 'open' });
         assert.equal(monitor.connectionState, 'connected');

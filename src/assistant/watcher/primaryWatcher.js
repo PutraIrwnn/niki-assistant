@@ -4,17 +4,34 @@
  * NEVER sends messages or read receipts from the primary WhatsApp socket.
  */
 
+const fs = require('node:fs/promises');
+const path = require('node:path');
 const {
     default: makeWASocket,
     useMultiFileAuthState,
     DisconnectReason,
-    fetchLatestBaileysVersion
+    fetchLatestBaileysVersion,
+    Browsers
 } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
 const { normalizePhone, extractSenderPhones } = require('../utils/ownerGate');
 
 const GROUP_SUBJECT_TTL_MS = 60 * 60 * 1000;
+const MAX_PAIRING_ATTEMPTS = 2;
+
+async function cleanUnregisteredAuthDir(authDir) {
+    try {
+        const credsPath = path.join(authDir, 'creds.json');
+        const raw = await fs.readFile(credsPath, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.registered !== true) {
+            await fs.rm(authDir, { recursive: true, force: true });
+        }
+    } catch {
+        // Ignore when authDir/creds.json does not exist yet
+    }
+}
 
 function unwrapPrimaryMessage(message) {
     let current = message;
@@ -134,6 +151,7 @@ async function startPrimaryWatcher({
 
     let activePrimarySock = null;
     let stopped = false;
+    let pairingAttempts = 0;
 
     const resolveGroupSubject = async (groupJid) => {
         const cached = groupSubjectCache.get(groupJid);
@@ -166,6 +184,7 @@ async function startPrimaryWatcher({
         if (stopped) return null;
         primaryInboxMonitor.setConnectionState('connecting');
 
+        await cleanUnregisteredAuthDir(authDir);
         const { state, saveCreds } = await useMultiFileAuthStateImpl(authDir);
         let version;
         try {
@@ -178,7 +197,7 @@ async function startPrimaryWatcher({
             auth: state,
             version,
             logger: pino({ level: 'silent' }),
-            browser: ['Niki-Inbox-Monitor', 'Chrome', '1.0.0'],
+            browser: Browsers.ubuntu('Chrome'),
             markOnlineOnConnect: false,
             syncFullHistory: false
         });
@@ -199,8 +218,18 @@ async function startPrimaryWatcher({
         primarySock.ev.on('connection.update', (update) => {
             const { connection, lastDisconnect, qr } = update || {};
 
-            if (!state.creds?.registered && authMode === 'pairing' && pairingPhone && !pairingRequested && (connection === 'connecting' || qr)) {
+            if (!state.creds?.registered && authMode === 'pairing' && pairingPhone && qr && !pairingRequested) {
                 pairingRequested = true;
+                pairingAttempts += 1;
+                if (pairingAttempts > MAX_PAIRING_ATTEMPTS) {
+                    primaryInboxMonitor.setConnectionState('pairing_failed');
+                    console.warn('⚠️ Pairing kode WA utama gagal/timeout. Gunakan QR di Termius: node scripts/pair-primary.js');
+                    void notifyOwnerViaBot(
+                        'Kode pairing otomatis belum berhasil (sering diblokir WA kalau dari IP cloud). Cara paling gampang & pasti tembus: buka Termius, masuk ke ~/niki-assistant lalu jalankan `node scripts/pair-primary.js` buat scan QR pakai WA utama kamu, abis itu `pm2 restart niki` ya.'
+                    );
+                    return;
+                }
+
                 primaryInboxMonitor.setConnectionState('pairing');
                 pairingTimer = setTimeout(async () => {
                     if (stopped || state.creds?.registered || typeof primarySock.requestPairingCode !== 'function') {
@@ -209,15 +238,15 @@ async function startPrimaryWatcher({
                     try {
                         const rawCode = await primarySock.requestPairingCode(pairingPhone);
                         const formatted = formatPairingCode(rawCode);
-                        console.log(`\n🔐 [Primary WA Watcher] KODE PAIRING: ${formatted} (Nomor: ${pairingPhone})\n`);
+                        console.log(`\n🔐 [Primary WA Watcher] KODE PAIRING (${pairingAttempts}/${MAX_PAIRING_ATTEMPTS}): ${formatted} (Nomor: ${pairingPhone})\n`);
                         await notifyOwnerViaBot(
-                            `Kode pairing buat sambungin WA utama kamu ke pemantau pasif Niki: ${formatted}\n\nBuka WhatsApp utama -> Perangkat Tertaut -> Tautkan Perangkat -> Tautkan dengan nomor telepon, lalu masukin kode di atas ya.`
+                            `Kode pairing buat sambungin WA utama kamu ke pemantau pasif Niki: ${formatted}\n\nBuka WhatsApp utama -> Perangkat Tertaut -> Tautkan Perangkat -> Tautkan dengan nomor telepon, lalu masukin kode di atas ya.\n(Kalau gagal dari HP, buka Termius lalu jalankan: node scripts/pair-primary.js untuk scan QR langsung.)`
                         );
                     } catch (err) {
                         console.warn('⚠️ Gagal meminta kode pairing WA utama, fallback ke QR:', err?.message || err);
-                        if (qr) qrcode.generate(qr, { small: true });
+                        qrcode.generate(qr, { small: true });
                     }
-                }, 2500);
+                }, 500);
                 if (pairingTimer.unref) pairingTimer.unref();
             } else if (qr && (!pairingPhone || authMode !== 'pairing')) {
                 primaryInboxMonitor.setConnectionState('pairing');
@@ -227,6 +256,7 @@ async function startPrimaryWatcher({
 
             if (connection === 'open') {
                 clearPairingTimer();
+                pairingAttempts = 0;
                 primaryInboxMonitor.setConnectionState('connected');
                 console.log('✅ Primary WhatsApp Passive Watcher Connected (read-only)');
             } else if (connection === 'close') {
@@ -237,9 +267,13 @@ async function startPrimaryWatcher({
                     primaryInboxMonitor.setConnectionState('logged_out');
                     console.warn('⛔ Primary WA Watcher logged out. Hapus folder auth_info_primary jika ingin tautkan ulang.');
                     void notifyOwnerViaBot(
-                        'Koneksi pemantau pasif WA utamamu terputus (logged out). Kalau mau disambungin lagi, hapus folder auth_info_primary di VPS lalu restart Niki ya.'
+                        'Koneksi pemantau pasif WA utamamu terputus (logged out). Kalau mau disambungin lagi, jalankan `node scripts/pair-primary.js --reset` di Termius lalu `pm2 restart niki` ya.'
                     );
                 } else if (!stopped) {
+                    if (!state.creds?.registered && authMode === 'pairing' && pairingAttempts >= MAX_PAIRING_ATTEMPTS) {
+                        primaryInboxMonitor.setConnectionState('pairing_failed');
+                        return;
+                    }
                     primaryInboxMonitor.setConnectionState('disconnected');
                     const retryTimer = setTimeout(() => {
                         connectPrimary().catch(err => console.error('Primary watcher reconnect error:', err));
