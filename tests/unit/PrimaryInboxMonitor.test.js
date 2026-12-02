@@ -566,3 +566,148 @@ test('NikiOrchestrator confirms save_inbox_item on elongated "iyaa simpen..." wi
         await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
 });
+
+test('PrimaryInboxMonitorService checks registered schedules/tasks/reminders, surfaces schedule_note, and blocks same-chat/existing duplicates', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'niki-inbox-ctx2-'));
+    try {
+        const filePath = path.join(tmpDir, 'primary_inbox.json');
+        const sentNotifs = [];
+        const seenInstructions = [];
+        let activePending = null;
+
+        const pendingRepo = {
+            async findActive() { return activePending; },
+            async create(data) {
+                activePending = { id: 201, status: 'pending', ...data };
+                return activePending;
+            }
+        };
+
+        const courseService = {
+            courseRepo: {
+                async listCourses() {
+                    return [{
+                        id: 1,
+                        name: 'Sistem Pendukung Keputusan',
+                        alias: 'SPK',
+                        lecturer: 'Shofa Shofiah Hilabi',
+                        schedules: [{ day_of_week: 4, start_time: '08:00:00', end_time: '10:30:00', room: 'Lab 2' }]
+                    }];
+                }
+            },
+            async getEffectiveScheduleForDate() { return []; }
+        };
+
+        const taskService = {
+            async getUpcomingTasks() {
+                return [{ id: 10, title: 'Sosialisasi Divisi Humas', deadline_at: '2026-12-03 23:59' }];
+            }
+        };
+
+        const reminderService = {
+            async listUpcomingPending() { return []; }
+        };
+
+        const monitor = new PrimaryInboxMonitorService({
+            filePath,
+            ownerJid: '628123456789@s.whatsapp.net',
+            pendingRepo,
+            courseService,
+            taskService,
+            reminderService,
+            geminiClient: {
+                async generateTurn({ systemInstruction, contents }) {
+                    seenInstructions.push(systemInstruction);
+                    const prompt = contents[0].parts[0].text;
+                    if (prompt.includes('share goole meet')) {
+                        return {
+                            text: JSON.stringify({
+                                is_actionable: true,
+                                kind: 'reminder',
+                                title: 'Google Meet SPK',
+                                deadline_at: '2026-12-02 19:00',
+                                remind_at: null,
+                                summary: 'Dosen share Google Meet jam 7 malam',
+                                schedule_note: 'Di jadwalmu Sistem Pendukung Keputusan itu hari Kamis 08:00-10:30, bukan Selasa 19:00 WIB.'
+                            })
+                        };
+                    }
+                    if (prompt.includes('presentasi lagi')) {
+                        return {
+                            text: JSON.stringify({
+                                is_actionable: true,
+                                kind: 'reminder',
+                                title: 'Persiapan Presentasi SPK',
+                                deadline_at: '2026-12-02 19:30',
+                                remind_at: null,
+                                summary: 'Follow up presentasi SPK di hari yang sama',
+                                schedule_note: null
+                            })
+                        };
+                    }
+                    return {
+                        text: JSON.stringify({
+                            is_actionable: true,
+                            kind: 'reminder',
+                            title: 'Sosialisasi Divisi Humas',
+                            deadline_at: '2026-12-03 23:59',
+                            remind_at: null,
+                            summary: 'Besok sosialisasi dengan Divisi Humas',
+                            schedule_note: null
+                        })
+                    };
+                }
+            }
+        });
+
+        monitor.setBotSocket({
+            async sendMessage(jid, content) {
+                sentNotifs.push({ jid, content });
+                return { key: { id: `N-${sentNotifs.length}` } };
+            }
+        });
+
+        // 1. Mismatched schedule surfaces schedule_note and includes courses in systemInstruction
+        const res1 = await monitor.handlePrimaryMessage({
+            waMessageId: 'SPK-1',
+            chatJid: '12036309@g.us',
+            chatName: 'MK SISTEM PENDUKUNG KEPUTUSAN',
+            senderName: 'Shofa Shofiah Hilabi',
+            isGroup: true,
+            text: 'Nt jam 7 an aja ya share goole meet nya'
+        });
+        assert.equal(res1.captured, true);
+        assert.equal(res1.notified, true);
+        assert.match(seenInstructions[0], /Sistem Pendukung Keputusan/);
+        assert.match(seenInstructions[0], /Kamis 08:00-10:30/);
+        assert.match(sentNotifs[0].content.text, /Catatan jadwal: Di jadwalmu Sistem Pendukung Keputusan/);
+
+        // 2. Follow-up message in same group & same date within cooldown -> blocked as duplicate_recent_capture
+        const res2 = await monitor.handlePrimaryMessage({
+            waMessageId: 'SPK-2',
+            chatJid: '12036309@g.us',
+            chatName: 'MK SISTEM PENDUKUNG KEPUTUSAN',
+            senderName: 'Shofa Shofiah Hilabi',
+            isGroup: true,
+            text: 'jangan lupa presentasi lagi jam 7.30 ya'
+        });
+        assert.equal(res2.captured, false);
+        assert.equal(res2.reason, 'duplicate_recent_capture');
+        assert.equal(sentNotifs.length, 1);
+
+        // 3. Topic already present in upcomingTasks on same date -> blocked as already_scheduled
+        const res3 = await monitor.handlePrimaryMessage({
+            waMessageId: 'HUMAS-1',
+            chatJid: '12036310@g.us',
+            chatName: 'Div Acara',
+            senderName: 'muhammad sam',
+            isGroup: true,
+            text: 'besok sosialisasi yaa sama divisi humas jam 23:59'
+        });
+        assert.equal(res3.captured, false);
+        assert.equal(res3.reason, 'already_scheduled');
+        assert.equal(sentNotifs.length, 1);
+    } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+});

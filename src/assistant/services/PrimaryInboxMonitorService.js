@@ -10,7 +10,36 @@ const defaultTimeUtil = require('../utils/time');
 
 const ACTIONABLE_SIGNAL_RE = /\b(tugas|deadline|dl|dikumpul|dikumpulkan|kumpul|kumpulkan|submit|pengumpulan|presentasi|makalah|laporan|praktikum|kuis|quiz|uts|uas|ujian|revisi|kelompok|rapat|meeting|zoom|gmeet|meet|jadwal|pindah\s+jam|libur|kosong|pengumuman|perhatian|info\s+penting|besok|lusa|minggu\s+depan|jam\s+\d{1,2}|pukul\s+\d{1,2}|tolong|minta\s+tolong|jangan\s+lupa|ingetin|ingat)\b/i;
 const FINGERPRINT_TTL_MS = 5 * 60 * 1000;
+const SAME_CHAT_DATE_COOLDOWN_MS = 4 * 60 * 60 * 1000;
+const RECENT_CAPTURE_WINDOW_MS = 12 * 60 * 60 * 1000;
 const MAX_SEEN_MSG_IDS = 500;
+const DAY_NAMES_ID = ['', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Minggu'];
+const STOP_WORDS = new Set(['dan', 'di', 'ke', 'dari', 'yang', 'yg', 'untuk', 'buat', 'pada', 'dengan', 'atau', 'ini', 'itu', 'ya', 'yaa', 'aja', 'nya', 'rapat', 'kumpul', 'info', 'tugas', 'pengingat', 'agenda', 'catatan', 'mk']);
+
+function normalizeTokens(text) {
+    return String(text || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter(w => w.length >= 2 && !STOP_WORDS.has(w));
+}
+
+function tokenOverlapRatio(a, b) {
+    const tokensA = normalizeTokens(a);
+    const tokensB = normalizeTokens(b);
+    if (tokensA.length === 0 || tokensB.length === 0) return 0;
+    const setB = new Set(tokensB);
+    let hits = 0;
+    for (const t of tokensA) {
+        if (setB.has(t)) hits++;
+    }
+    return hits / Math.min(tokensA.length, tokensB.length);
+}
+
+function extractDatePart(dateTimeStr) {
+    const m = String(dateTimeStr || '').match(/^(\d{4}-\d{2}-\d{2})/);
+    return m ? m[1] : null;
+}
 
 function stripCodeFences(raw) {
     return String(raw || '')
@@ -39,6 +68,7 @@ class PrimaryInboxMonitorService {
         geminiClient = null,
         pendingRepo = null,
         historyRepo = null,
+        courseService = null,
         taskService = null,
         reminderService = null,
         noteService = null,
@@ -50,6 +80,7 @@ class PrimaryInboxMonitorService {
         this.geminiClient = geminiClient;
         this.pendingRepo = pendingRepo;
         this.historyRepo = historyRepo;
+        this.courseService = courseService;
         this.taskService = taskService;
         this.reminderService = reminderService;
         this.noteService = noteService;
@@ -155,11 +186,120 @@ class PrimaryInboxMonitorService {
         return false;
     }
 
-    async analyzeIncomingMessage({ text, senderName = '', chatName = '', isGroup = false, now = this.timeUtil.getNowWib() } = {}) {
+    async _buildOwnerContext({ now = this.timeUtil.getNowWib(), chatJid = '' } = {}) {
+        const todayStr = this.timeUtil.formatDateWib(now);
+        const tomorrowDate = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+        const tomorrowStr = this.timeUtil.formatDateWib(tomorrowDate);
+
+        const [rawCourses, todaySchedule, tomorrowSchedule, rawTasks, rawReminders] = await Promise.all([
+            this.courseService?.courseRepo?.listCourses
+                ? this.courseService.courseRepo.listCourses().catch(() => [])
+                : Promise.resolve([]),
+            this.courseService?.getEffectiveScheduleForDate
+                ? this.courseService.getEffectiveScheduleForDate(todayStr).catch(() => [])
+                : Promise.resolve([]),
+            this.courseService?.getEffectiveScheduleForDate
+                ? this.courseService.getEffectiveScheduleForDate(tomorrowStr).catch(() => [])
+                : Promise.resolve([]),
+            this.taskService?.getUpcomingTasks
+                ? this.taskService.getUpcomingTasks(14).catch(() => [])
+                : Promise.resolve([]),
+            this.reminderService?.listUpcomingPending
+                ? this.reminderService.listUpcomingPending(now, 20).catch(() => [])
+                : Promise.resolve([])
+        ]);
+
+        const courses = (Array.isArray(rawCourses) ? rawCourses : []).map(c => ({
+            name: c.name,
+            alias: c.alias || null,
+            lecturer: c.lecturer || null,
+            slots: (c.schedules || []).map(s => `${DAY_NAMES_ID[s.day_of_week] || s.day_of_week} ${String(s.start_time || '').slice(0, 5)}-${String(s.end_time || '').slice(0, 5)}`)
+        }));
+
+        const compactSchedule = (list) => (Array.isArray(list) ? list : []).map(s => ({
+            course: s.course_name || s.name,
+            alias: s.course_alias || s.alias || null,
+            time: `${s.start_time || ''}-${s.end_time || ''}`,
+            lecturer: s.lecturer || null,
+            override: s.is_override ? (s.override_type || 'override') : null
+        }));
+
+        const upcomingTasks = (Array.isArray(rawTasks) ? rawTasks : []).slice(0, 15).map(t => ({
+            title: t.title,
+            deadline_at: t.deadline_at || null
+        }));
+
+        const upcomingReminders = (Array.isArray(rawReminders) ? rawReminders : []).slice(0, 15).map(r => ({
+            title: r.title,
+            event_at: r.event_at || null,
+            remind_at_wib: r.remind_at_wib || null
+        }));
+
+        const nowMs = Date.now();
+        const recentChatCaptures = (this.config.items || [])
+            .filter(i => {
+                if (chatJid && i.chatJid !== chatJid) return false;
+                const ts = Date.parse(i.createdAt || '');
+                return Number.isFinite(ts) && (nowMs - ts) <= RECENT_CAPTURE_WINDOW_MS;
+            })
+            .slice(0, 5)
+            .map(i => ({
+                status: i.status,
+                kind: i.kind,
+                title: i.title,
+                deadlineAt: i.deadlineAt || null,
+                createdAt: i.createdAt
+            }));
+
+        return {
+            courses,
+            todaySchedule: compactSchedule(todaySchedule),
+            tomorrowSchedule: compactSchedule(tomorrowSchedule),
+            upcomingTasks,
+            upcomingReminders,
+            recentChatCaptures
+        };
+    }
+
+    _findDuplicateCapture(analysis, { chatJid = '', ownerContext = null } = {}) {
+        const targetDate = extractDatePart(analysis.deadline_at || analysis.remind_at);
+        const nowMs = Date.now();
+
+        for (const prev of (this.config.items || [])) {
+            const prevTs = Date.parse(prev.createdAt || '');
+            if (!Number.isFinite(prevTs) || nowMs - prevTs > RECENT_CAPTURE_WINDOW_MS) continue;
+
+            const prevDate = extractDatePart(prev.deadlineAt || prev.remindAt);
+            const sameChat = Boolean(chatJid && prev.chatJid === chatJid);
+            const sameDate = Boolean(targetDate && prevDate && targetDate === prevDate);
+
+            if (sameChat && sameDate && (nowMs - prevTs) <= SAME_CHAT_DATE_COOLDOWN_MS) {
+                return { reason: 'duplicate_recent_capture', existing: prev };
+            }
+            if (tokenOverlapRatio(analysis.title, prev.title) >= 0.6 && (!targetDate || !prevDate || sameDate)) {
+                return { reason: 'duplicate_recent_capture', existing: prev };
+            }
+        }
+
+        const existingItems = [
+            ...(ownerContext?.upcomingTasks || []).map(t => ({ title: t.title, date: extractDatePart(t.deadline_at) })),
+            ...(ownerContext?.upcomingReminders || []).map(r => ({ title: r.title, date: extractDatePart(r.event_at || r.remind_at_wib) }))
+        ];
+        for (const ex of existingItems) {
+            if (tokenOverlapRatio(analysis.title, ex.title) >= 0.6 && (!targetDate || !ex.date || targetDate === ex.date)) {
+                return { reason: 'already_scheduled', existing: ex };
+            }
+        }
+
+        return null;
+    }
+
+    async analyzeIncomingMessage({ text, senderName = '', chatName = '', isGroup = false, chatJid = '', now = this.timeUtil.getNowWib(), ownerContext = null } = {}) {
         if (!this.geminiClient || typeof this.geminiClient.generateTurn !== 'function') {
             return { is_actionable: false, kind: 'none' };
         }
 
+        const ctx = ownerContext || await this._buildOwnerContext({ now, chatJid });
         const todayStr = this.timeUtil.formatDateWib(now);
         const timeStr = this.timeUtil.formatTimeWib(now);
         const weekCal = typeof this.timeUtil.buildWeekCalendarWib === 'function'
@@ -171,10 +311,19 @@ class PrimaryInboxMonitorService {
             `Waktu sekarang (WIB): ${todayStr} pukul ${timeStr}.`,
             weekCal?.thisWeekLine ? `Kalender minggu ini: ${weekCal.thisWeekLine}` : '',
             weekCal?.nextWeekLine ? `Kalender minggu depan: ${weekCal.nextWeekLine}` : '',
-            'Tentukan apakah pesan masuk ini berisi hal yang PERLU DITINDAKLANJUTI owner: tugas kuliah, deadline, kuis/ujian, rapat/agenda, perubahan jadwal, atau permintaan tolong spesifik.',
-            'Obrolan santai, bercandaan, stiker/ucapan biasa, spam, atau promo wajib return is_actionable: false.',
+            ctx.courses.length > 0 ? `Daftar matkul & jadwal reguler owner: ${JSON.stringify(ctx.courses)}` : '',
+            ctx.todaySchedule.length > 0 ? `Jadwal efektif hari ini: ${JSON.stringify(ctx.todaySchedule)}` : '',
+            ctx.tomorrowSchedule.length > 0 ? `Jadwal efektif besok: ${JSON.stringify(ctx.tomorrowSchedule)}` : '',
+            ctx.upcomingTasks.length > 0 ? `Tugas aktif owner: ${JSON.stringify(ctx.upcomingTasks)}` : '',
+            ctx.upcomingReminders.length > 0 ? `Agenda/pengingat aktif owner: ${JSON.stringify(ctx.upcomingReminders)}` : '',
+            ctx.recentChatCaptures.length > 0 ? `Tangkapan 12 jam terakhir dari chat ini: ${JSON.stringify(ctx.recentChatCaptures)}` : '',
+            'Aturan ketat:',
+            '- Tentukan apakah pesan masuk ini berisi hal BARU yang PERLU DITINDAKLANJUTI owner: tugas kuliah, deadline, kuis/ujian, rapat/agenda, perubahan jadwal, atau permintaan tolong spesifik.',
+            '- Obrolan santai, bercandaan, pertanyaan cek kesiapan/koordinasi live tanpa tugas baru ("ada yg udah siap presentasi blm", "udah join belum", "share linknya"), spam, atau promo wajib return is_actionable: false.',
+            '- JIKA info/topik/acara tersebut sudah ada di tugas aktif, agenda aktif, jadwal reguler hari ini tanpa perubahan baru, atau sudah ada di tangkapan 12 jam terakhir dari chat ini -> wajib return is_actionable: false (jangan mengulang notifikasi).',
+            '- JIKA pesan dari dosen/grup matkul menyebut jadwal/jam yang BENTROK atau TIDAK SESUAI dengan jadwal reguler matkul yang didaftarkan owner, tulis peringatan singkat di field `schedule_note` (contoh: "Di jadwalmu SPK terjadwal hari Kamis 08:00-10:30 WIB, bukan Selasa 19:00 WIB"). Jika sesuai atau tidak terkait matkul, isi `schedule_note`: null.',
             'Balas HANYA JSON valid tanpa markdown:',
-            '{"is_actionable": boolean, "kind": "task"|"reminder"|"note"|"none", "title": string, "deadline_at": "YYYY-MM-DD HH:mm"|null, "remind_at": "YYYY-MM-DD HH:mm"|null, "summary": string}'
+            '{"is_actionable": boolean, "kind": "task"|"reminder"|"note"|"none", "title": string, "deadline_at": "YYYY-MM-DD HH:mm"|null, "remind_at": "YYYY-MM-DD HH:mm"|null, "summary": string, "schedule_note": string|null}'
         ].filter(Boolean).join('\n');
 
         const sourceDesc = isGroup
@@ -200,14 +349,15 @@ class PrimaryInboxMonitorService {
                 title: String(parsed.title || 'Info dari WA Utama').trim().slice(0, 200),
                 deadline_at: parsed.deadline_at ? String(parsed.deadline_at).trim() : null,
                 remind_at: parsed.remind_at ? String(parsed.remind_at).trim() : null,
-                summary: String(parsed.summary || text || '').trim().slice(0, 300)
+                summary: String(parsed.summary || text || '').trim().slice(0, 300),
+                schedule_note: parsed.schedule_note ? String(parsed.schedule_note).trim().slice(0, 250) : null
             };
         } catch {
             return { is_actionable: false, kind: 'none' };
         }
     }
 
-    _buildOwnerNotification(item) {
+    _buildOwnerNotification(item, { hasOtherPending = false } = {}) {
         const who = item.isGroup
             ? `${item.senderName || 'Seseorang'} di grup ${item.chatName || 'Grup'}`
             : (item.senderName || item.chatName || 'Kontak WA utama');
@@ -218,12 +368,20 @@ class PrimaryInboxMonitorService {
             ? ` (waktu/deadline: ${item.deadlineAt} WIB)`
             : (item.remindAt ? ` (waktu: ${item.remindAt} WIB)` : '');
 
-        return [
+        const lines = [
             `Eh, barusan ada chat masuk di WA utamamu dari ${who} yang kayaknya penting nih:`,
             `"${item.rawSnippet}"`,
-            `Terdeteksi sebagai ${kindLabel}: ${item.title}${timeInfo}.`,
-            `Mau aku langsung simpen ke ${kindLabel} kamu sekarang? Balas "iya" aja kalau mau, atau bilang mau diubah ke mana ya.`
-        ].join('\n\n');
+            `Terdeteksi sebagai ${kindLabel}: ${item.title}${timeInfo}.`
+        ];
+        if (item.scheduleNote) {
+            lines.push(`Catatan jadwal: ${item.scheduleNote}`);
+        }
+        lines.push(
+            hasOtherPending
+                ? `Lagi ada konfirmasi sebelumnya yang masih nunggu nih, jadi kalau mau simpen yang ini bilang aja "simpen ${item.title}" ya.`
+                : `Mau aku langsung simpen ke ${kindLabel} kamu sekarang? Balas "iya" aja kalau mau, atau bilang mau diubah ke mana ya.`
+        );
+        return lines.join('\n\n');
     }
 
     async handlePrimaryMessage(evt = {}) {
@@ -249,16 +407,24 @@ class PrimaryInboxMonitorService {
         }
 
         const now = this.timeUtil.getNowWib();
+        const ownerContext = await this._buildOwnerContext({ now, chatJid });
         const analysis = await this.analyzeIncomingMessage({
             text,
             senderName,
             chatName,
             isGroup,
-            now
+            chatJid,
+            now,
+            ownerContext
         });
 
         if (!analysis.is_actionable || analysis.kind === 'none') {
             return { captured: false, reason: 'not_actionable' };
+        }
+
+        const dupCheck = this._findDuplicateCapture(analysis, { chatJid, ownerContext });
+        if (dupCheck) {
+            return { captured: false, reason: dupCheck.reason };
         }
 
         const item = {
@@ -267,6 +433,7 @@ class PrimaryInboxMonitorService {
             kind: analysis.kind,
             title: analysis.title,
             summary: analysis.summary,
+            scheduleNote: analysis.schedule_note || null,
             deadlineAt: analysis.deadline_at,
             remindAt: analysis.remind_at,
             rawSnippet: String(text || '').trim().slice(0, 500),
@@ -286,8 +453,7 @@ class PrimaryInboxMonitorService {
         }
         await this._persist();
 
-        const notifText = this._buildOwnerNotification(item);
-
+        let hasOtherPending = false;
         if (this.pendingRepo && this.ownerJid && typeof this.pendingRepo.create === 'function') {
             try {
                 const existing = typeof this.pendingRepo.findActive === 'function'
@@ -304,11 +470,15 @@ class PrimaryInboxMonitorService {
                         summary: `Simpan info WA utama (${item.title}) ke ${item.kind}`,
                         expires_at: expiresAt
                     });
+                } else {
+                    hasOtherPending = true;
                 }
             } catch {
                 // Keep capture even if pending_actions DB is temporarily unreachable
             }
         }
+
+        const notifText = this._buildOwnerNotification(item, { hasOtherPending });
 
         let notified = false;
         if (this.botSock && typeof this.botSock.sendMessage === 'function' && this.ownerJid) {

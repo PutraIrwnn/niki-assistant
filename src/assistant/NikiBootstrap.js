@@ -116,6 +116,7 @@ function createNikiAssistant(dbPool, env = process.env, overrides = {}) {
         geminiClient,
         pendingRepo,
         historyRepo,
+        courseService,
         taskService,
         reminderService,
         noteService,
