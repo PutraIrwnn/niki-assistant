@@ -18,7 +18,7 @@ const {
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
 const { normalizePhone } = require('../src/assistant/utils/ownerGate');
-const { formatPairingCode } = require('../src/assistant/watcher/primaryWatcher');
+const { formatPairingCode, isCredsPaired } = require('../src/assistant/watcher/primaryWatcher');
 
 const authDir = process.env.PRIMARY_AUTH_DIR || 'auth_info_primary';
 const usePairing = process.argv.includes('--pairing');
@@ -33,7 +33,7 @@ async function prepareAuthDir() {
     try {
         const raw = await fs.readFile(path.join(authDir, 'creds.json'), 'utf8');
         const parsed = JSON.parse(raw);
-        if (parsed && parsed.registered !== true) {
+        if (parsed && !isCredsPaired(parsed)) {
             await fs.rm(authDir, { recursive: true, force: true });
         }
     } catch {
@@ -96,6 +96,10 @@ async function main() {
             if (connection === 'open') {
                 if (done) return;
                 done = true;
+                if (state.creds) {
+                    state.creds.registered = true;
+                    await Promise.resolve(saveCreds()).catch(() => {});
+                }
                 console.log('\n✅ WA Utama berhasil ditautkan ke', authDir);
                 console.log('👉 Sekarang jalankan: pm2 restart niki\n');
                 setTimeout(() => {

@@ -5,7 +5,13 @@ const os = require('node:os');
 const path = require('path');
 
 const PrimaryInboxMonitorService = require('../../src/assistant/services/PrimaryInboxMonitorService');
-const { createPrimaryUpsertHandler, startPrimaryWatcher, formatPairingCode } = require('../../src/assistant/watcher/primaryWatcher');
+const {
+    createPrimaryUpsertHandler,
+    startPrimaryWatcher,
+    formatPairingCode,
+    isCredsPaired,
+    cleanUnregisteredAuthDir
+} = require('../../src/assistant/watcher/primaryWatcher');
 const NikiOrchestrator = require('../../src/assistant/NikiOrchestrator');
 
 test('PrimaryInboxMonitorService pre-filters chit-chat, classifies actionable messages, notifies owner, deduplicates, and confirms save via iya', async () => {
@@ -314,6 +320,33 @@ test('Guest role cannot view or call primary inbox monitor tools', async () => {
         assert.equal(seenTools.includes('list_inbox_captures'), false);
         assert.equal(seenTools.includes('save_inbox_capture'), false);
         assert.equal(seenTools.includes('configure_primary_watcher'), false);
+    } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+});
+
+test('isCredsPaired and cleanUnregisteredAuthDir preserve QR-paired sessions even when registered=false', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'niki-creds-'));
+    try {
+        const qrAuthDir = path.join(tmpDir, 'qr_paired');
+        await fs.mkdir(qrAuthDir, { recursive: true });
+        await fs.writeFile(path.join(qrAuthDir, 'creds.json'), JSON.stringify({
+            registered: false,
+            me: { id: '628123456789:5@s.whatsapp.net', name: 'Putra' },
+            account: { details: 'abc' }
+        }));
+        assert.equal(isCredsPaired(JSON.parse(await fs.readFile(path.join(qrAuthDir, 'creds.json'), 'utf8'))), true);
+        await cleanUnregisteredAuthDir(qrAuthDir);
+        await fs.access(path.join(qrAuthDir, 'creds.json'));
+
+        const staleAuthDir = path.join(tmpDir, 'stale_half');
+        await fs.mkdir(staleAuthDir, { recursive: true });
+        await fs.writeFile(path.join(staleAuthDir, 'creds.json'), JSON.stringify({
+            registered: false,
+            me: { id: '628123456789@s.whatsapp.net', name: '~' }
+        }));
+        await cleanUnregisteredAuthDir(staleAuthDir);
+        await assert.rejects(() => fs.access(staleAuthDir));
     } finally {
         await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }

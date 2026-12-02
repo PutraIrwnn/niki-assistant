@@ -20,12 +20,16 @@ const { normalizePhone, extractSenderPhones } = require('../utils/ownerGate');
 const GROUP_SUBJECT_TTL_MS = 60 * 60 * 1000;
 const MAX_PAIRING_ATTEMPTS = 2;
 
+function isCredsPaired(creds) {
+    return Boolean(creds && (creds.registered === true || (creds.me?.id && creds.account)));
+}
+
 async function cleanUnregisteredAuthDir(authDir) {
     try {
         const credsPath = path.join(authDir, 'creds.json');
         const raw = await fs.readFile(credsPath, 'utf8');
         const parsed = JSON.parse(raw);
-        if (parsed && parsed.registered !== true) {
+        if (parsed && !isCredsPaired(parsed)) {
             await fs.rm(authDir, { recursive: true, force: true });
         }
     } catch {
@@ -217,8 +221,9 @@ async function startPrimaryWatcher({
 
         primarySock.ev.on('connection.update', (update) => {
             const { connection, lastDisconnect, qr } = update || {};
+            const alreadyPaired = isCredsPaired(state.creds);
 
-            if (!state.creds?.registered && authMode === 'pairing' && pairingPhone && qr && !pairingRequested) {
+            if (!alreadyPaired && authMode === 'pairing' && pairingPhone && qr && !pairingRequested) {
                 pairingRequested = true;
                 pairingAttempts += 1;
                 if (pairingAttempts > MAX_PAIRING_ATTEMPTS) {
@@ -232,7 +237,7 @@ async function startPrimaryWatcher({
 
                 primaryInboxMonitor.setConnectionState('pairing');
                 pairingTimer = setTimeout(async () => {
-                    if (stopped || state.creds?.registered || typeof primarySock.requestPairingCode !== 'function') {
+                    if (stopped || isCredsPaired(state.creds) || typeof primarySock.requestPairingCode !== 'function') {
                         return;
                     }
                     try {
@@ -248,7 +253,7 @@ async function startPrimaryWatcher({
                     }
                 }, 500);
                 if (pairingTimer.unref) pairingTimer.unref();
-            } else if (qr && (!pairingPhone || authMode !== 'pairing')) {
+            } else if (!alreadyPaired && qr && (!pairingPhone || authMode !== 'pairing')) {
                 primaryInboxMonitor.setConnectionState('pairing');
                 console.log('\n📲 [Primary WA Watcher] SCAN QR DENGAN WA UTAMA KAMU:\n');
                 qrcode.generate(qr, { small: true });
@@ -257,6 +262,10 @@ async function startPrimaryWatcher({
             if (connection === 'open') {
                 clearPairingTimer();
                 pairingAttempts = 0;
+                if (state.creds && state.creds.registered !== true) {
+                    state.creds.registered = true;
+                    Promise.resolve(saveCreds()).catch(() => {});
+                }
                 primaryInboxMonitor.setConnectionState('connected');
                 console.log('✅ Primary WhatsApp Passive Watcher Connected (read-only)');
             } else if (connection === 'close') {
@@ -270,7 +279,7 @@ async function startPrimaryWatcher({
                         'Koneksi pemantau pasif WA utamamu terputus (logged out). Kalau mau disambungin lagi, jalankan `node scripts/pair-primary.js --reset` di Termius lalu `pm2 restart niki` ya.'
                     );
                 } else if (!stopped) {
-                    if (!state.creds?.registered && authMode === 'pairing' && pairingAttempts >= MAX_PAIRING_ATTEMPTS) {
+                    if (!isCredsPaired(state.creds) && authMode === 'pairing' && pairingAttempts >= MAX_PAIRING_ATTEMPTS) {
                         primaryInboxMonitor.setConnectionState('pairing_failed');
                         return;
                     }
@@ -311,5 +320,7 @@ module.exports = {
     startPrimaryWatcher,
     createPrimaryUpsertHandler,
     extractPrimaryMessageText,
-    formatPairingCode
+    formatPairingCode,
+    isCredsPaired,
+    cleanUnregisteredAuthDir
 };
