@@ -16,6 +16,7 @@ const { startPrimaryWatcher } = require('./src/assistant/watcher/primaryWatcher'
 let enginesInitialized = false;
 let nikiScheduler = null;
 let primaryInboxMonitor = null;
+let focusTimerService = null;
 let primaryWatcherStarted = false;
 let currentBotSock = null;
 let hasClearedTerminal = false;
@@ -27,10 +28,12 @@ async function initAssistant() {
     const {
         nikiAssistant,
         nikiScheduler: scheduler,
-        primaryInboxMonitor: inboxMonitor
+        primaryInboxMonitor: inboxMonitor,
+        focusTimerService: focusTimer
     } = createNikiAssistant(pool, process.env);
     nikiScheduler = scheduler;
     primaryInboxMonitor = inboxMonitor;
+    focusTimerService = focusTimer;
     setNikiAssistant(nikiAssistant);
 }
 
@@ -79,6 +82,9 @@ async function connectToWhatsApp() {
             if (primaryInboxMonitor) {
                 primaryInboxMonitor.setBotSocket(null);
             }
+            if (focusTimerService) {
+                focusTimerService.setBotSocket(null);
+            }
             const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
             console.log('\n❌ Koneksi terputus! Alasan:', lastDisconnect?.error?.message || 'Unknown error');
 
@@ -110,6 +116,9 @@ async function connectToWhatsApp() {
                         console.error('Primary watcher startup error:', err);
                     });
                 }
+            }
+            if (focusTimerService) {
+                focusTimerService.setBotSocket(sock);
             }
 
             const cyan = '\x1b[36m';

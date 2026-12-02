@@ -765,6 +765,104 @@ const TOOL_DECLARATIONS = [
             },
             required: ['action']
         }
+    },
+    {
+        name: 'batch_add_courses',
+        description: 'Import banyak mata kuliah sekaligus dari hasil baca foto/PDF KRS atau teks jadwal kuliah ke database.',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                courses: {
+                    type: 'array',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            name: { type: 'string' },
+                            alias: { type: 'string' },
+                            sks: { type: 'number' },
+                            lecturer: { type: 'string' },
+                            schedules: {
+                                type: 'array',
+                                items: {
+                                    type: 'object',
+                                    properties: {
+                                        day_of_week: { type: 'number', description: '1=Senin .. 7=Minggu' },
+                                        start_time: { type: 'string', description: 'HH:MM' },
+                                        end_time: { type: 'string', description: 'HH:MM' },
+                                        room: { type: 'string' }
+                                    },
+                                    required: ['day_of_week', 'start_time', 'end_time']
+                                }
+                            }
+                        },
+                        required: ['name']
+                    }
+                }
+            },
+            required: ['courses']
+        }
+    },
+    {
+        name: 'focus_timer',
+        description: 'Mulai, cek status, break, atau hentikan timer fokus / Pomodoro. Niki akan ping balik otomatis saat timer selesai.',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                action: {
+                    type: 'string',
+                    enum: ['start', 'break', 'stop', 'status']
+                },
+                minutes: { type: 'number', description: 'Durasi menit (default 25 untuk fokus, 5 untuk break).' },
+                label: { type: 'string', description: 'Label/topik sesi fokus.' },
+                break_minutes: { type: 'number', description: 'Durasi break setelah fokus (opsional).' }
+            },
+            required: ['action']
+        }
+    },
+    {
+        name: 'get_weekly_visual_recap',
+        description: 'Buat dan kirim kartu rekap mingguan visual (PNG) berisi ringkasan tugas, absensi, dan pengeluaran 7 hari terakhir.',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {}
+        }
+    },
+    {
+        name: 'sync_google_calendar',
+        description: 'Sinkronkan tugas & pengingat aktif ke Google Calendar (atau ekspor file .ics siap 1-tap import jika OAuth belum diatur).',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                days_ahead: { type: 'number', description: 'Batas hari ke depan (default 14).' },
+                custom_events: {
+                    type: 'array',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            title: { type: 'string' },
+                            start: { type: 'string', description: 'ISO datetime / tanggal' },
+                            end: { type: 'string' },
+                            description: { type: 'string' },
+                            location: { type: 'string' }
+                        },
+                        required: ['title', 'start']
+                    }
+                },
+                export_ics: { type: 'boolean', description: 'Jika true, paksa ekspor lampiran file .ics.' }
+            }
+        }
+    },
+    {
+        name: 'reply_with_voice',
+        description: 'Kirim balasan akhir turn ini sebagai voice note (VN / audio PTT) menggunakan Gemini TTS.',
+        parametersJsonSchema: {
+            type: 'object',
+            properties: {
+                enabled: { type: 'boolean', description: 'True untuk membalas dengan voice note.' },
+                style: { type: 'string', description: 'Gaya bicara singkat (opsional, misal: santai, semangat).' }
+            },
+            required: ['enabled']
+        }
     }
 ];
 

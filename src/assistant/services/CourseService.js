@@ -426,6 +426,66 @@ class CourseService {
 
         return effective;
     }
+
+    /**
+     * Batch-imports courses and weekly schedule slots (e.g. extracted from a KRS photo/PDF).
+     * Skips courses that already exist by exact/alias match to avoid duplicates.
+     * @param {Array<Object>} coursesInput
+     * @returns {Promise<Object>}
+     */
+    async batchImportCourses(coursesInput = []) {
+        if (!Array.isArray(coursesInput) || coursesInput.length === 0) {
+            throw new Error('Daftar mata kuliah tidak boleh kosong.');
+        }
+
+        const existingCourses = typeof this.courseRepo.listCourses === 'function'
+            ? await this.courseRepo.listCourses()
+            : [];
+        const existingNames = new Set(
+            existingCourses.flatMap(c => [c.name, c.alias].filter(Boolean).map(s => String(s).trim().toLowerCase()))
+        );
+
+        const imported = [];
+        const skipped = [];
+        const conflicts = [];
+
+        for (const raw of coursesInput) {
+            const name = String(raw?.name || '').trim();
+            if (!name) continue;
+            const alias = raw?.alias ? String(raw.alias).trim() : null;
+            const normName = name.toLowerCase();
+            const normAlias = alias ? alias.toLowerCase() : null;
+
+            if (existingNames.has(normName) || (normAlias && existingNames.has(normAlias))) {
+                skipped.push({ name, reason: 'Sudah terdaftar sebelumnya' });
+                continue;
+            }
+
+            const created = await this.addCourseWithSchedules({
+                name,
+                alias,
+                sks: Number(raw?.sks) || 3,
+                lecturer: raw?.lecturer ? String(raw.lecturer).trim() : null,
+                schedules: Array.isArray(raw?.schedules) ? raw.schedules : []
+            });
+            existingNames.add(normName);
+            if (normAlias) existingNames.add(normAlias);
+
+            imported.push(created);
+            if (Array.isArray(created.conflicts) && created.conflicts.length > 0) {
+                conflicts.push(...created.conflicts.map(c => ({ forCourse: name, with: c })));
+            }
+        }
+
+        return {
+            ok: true,
+            importedCount: imported.length,
+            skippedCount: skipped.length,
+            imported,
+            skipped,
+            conflicts
+        };
+    }
 }
 
 module.exports = CourseService;

@@ -10,17 +10,26 @@ const { getGeminiTools, getToolDeclarations } = require('./ai/nikiTools');
 
 const { readWebpageSummary } = require('./utils/webReader');
 const { performWebSearch } = require('./utils/webSearch');
+const { audioBufferToOpusPtt } = require('./utils/ttsAudio');
 
 const AFFIRMATIVE_RE = /^(ya|iya|gas|lanjut|lanjutkan|oke|ok|bener|betul|setuju|sip|siap|yoi|yap|yup|boleh|acc|eksekusi|pasang|hapus aja|ubah aja)\b/i;
 const AFFIRMATIVE_NEGATION_RE = /\b(gak\s+jadi|ga\s+jadi|nggak\s+jadi|enggak\s+jadi|tidak\s+jadi|batal|cancel|jangan)\b/i;
 const SUMMARY_INTENT_RE = /(rangkum|ringkas|baca|isi|jelasin|summarize|summary)/i;
 const FOLLOWUP_MEDIA_RE = /(file|pdf|dokumen|surat|gambar|foto|screenshot|\bss\b|lampiran|materi|isi|rangkum|ringkas|baca|jelasin|jelaskan|pelajari|diskusi|maksud|artinya|apaan|apa\s+itu|apa\s+tuh|itu\s+apa|ini\s+apa|tadi|barusan|di\s+atas|simpan|simpen|vault|catat|deadline)/i;
 const EXPLICIT_MEDIA_REF_RE = /\b(file|pdf|dokumen|surat|lampiran|gambar|foto|screenshot)\b/i;
+const VOICE_REPLY_RE = /\b(balas|jawab|ngomong|kirim|baca|jelasin|suarain|vn-in)\b.*\b(suara|voice\s*note|\bvn\b|audio)\b/i;
 const DAY_NAMES_ID = ['', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Minggu'];
 const RECENT_MEDIA_TTL_MS = 15 * 60 * 1000;
 const RECENT_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
 const GUEST_BASE_TOOLS = new Set(['get_weather', 'web_search', 'fetch_webpage_info', 'run_utility_command']);
 const GUEST_SCHEDULE_TOOLS = new Set(['get_schedule', 'list_courses']);
+const CORE_SELF_UPGRADE_TOOLS = new Set([
+    'inspect_codebase',
+    'request_core_patch',
+    'request_npm_install',
+    'list_patch_backups',
+    'request_rollback_patch'
+]);
 
 function deriveDaypartFromTimeStr(timeStr) {
     const hour = Number(String(timeStr || '').split(':')[0]);
@@ -89,6 +98,10 @@ class NikiOrchestrator {
         selfUpgradeService = null,
         accessControlService = null,
         primaryInboxMonitor = null,
+        focusTimerService = null,
+        weeklyRecapService = null,
+        googleCalendarService = null,
+        ttsConverter = audioBufferToOpusPtt,
         timeUtil = defaultTimeUtil,
         maxToolRounds = 8,
         historyLimit = 12,
@@ -110,6 +123,10 @@ class NikiOrchestrator {
         this.selfUpgradeService = selfUpgradeService;
         this.accessControlService = accessControlService;
         this.primaryInboxMonitor = primaryInboxMonitor;
+        this.focusTimerService = focusTimerService;
+        this.weeklyRecapService = weeklyRecapService;
+        this.googleCalendarService = googleCalendarService;
+        this.ttsConverter = ttsConverter;
         this.timeUtil = timeUtil;
         this.maxToolRounds = maxToolRounds;
         this.historyLimit = historyLimit;
@@ -330,6 +347,8 @@ class NikiOrchestrator {
 
         // 4. Tool-calling loop (bounded by maxToolRounds)
         const attachments = [];
+        const imageAttachments = [];
+        const voiceState = { requested: false, style: '' };
         let finalText = '';
 
         const allowedGuestTools = isGuest ? this._getAllowedGuestTools(guestProfile) : null;
@@ -344,7 +363,11 @@ class NikiOrchestrator {
                     const dynamicDecls = this.skillManagerService?.getDynamicToolDeclarations
                         ? await this.skillManagerService.getDynamicToolDeclarations()
                         : [];
-                    tools = getGeminiTools(dynamicDecls);
+                    let ownerDecls = getToolDeclarations(dynamicDecls);
+                    if (!this.selfUpgradeService) {
+                        ownerDecls = ownerDecls.filter(d => !CORE_SELF_UPGRADE_TOOLS.has(d.name));
+                    }
+                    tools = [{ functionDeclarations: ownerDecls }];
                 }
                 const turn = await this.geminiClient.generateTurn({
                     systemInstruction,
@@ -374,6 +397,8 @@ class NikiOrchestrator {
                             chatJid,
                             media,
                             attachments,
+                            imageAttachments,
+                            voiceState,
                             now,
                             runUtilityCommand,
                             senderRole: isGuest ? 'guest' : 'owner',
@@ -403,8 +428,30 @@ class NikiOrchestrator {
             }
         }
 
+        let voiceBuffer = null;
+        const wantsVoice = !isGuest && (voiceState.requested || VOICE_REPLY_RE.test(userText));
+        if (wantsVoice && finalText && finalText !== '__SILENT__' && typeof this.geminiClient?.synthesizeSpeech === 'function') {
+            try {
+                const ttsRes = await this.geminiClient.synthesizeSpeech(finalText, {
+                    style: voiceState.style || ''
+                });
+                if (Buffer.isBuffer(ttsRes?.audioBuffer) && ttsRes.audioBuffer.length > 0) {
+                    const ext = String(ttsRes.mimeType || '').includes('mpeg') ? 'mp3' : 'wav';
+                    voiceBuffer = typeof this.ttsConverter === 'function'
+                        ? await this.ttsConverter(ttsRes.audioBuffer, ext)
+                        : ttsRes.audioBuffer;
+                }
+            } catch {
+                voiceBuffer = null;
+            }
+        }
+
         await this._appendHistory(chatJid, 'model', finalText);
-        return attachments.length > 0 ? { text: finalText, attachments } : { text: finalText };
+        const result = { text: finalText };
+        if (attachments.length > 0) result.attachments = attachments;
+        if (imageAttachments.length > 0) result.imageAttachments = imageAttachments;
+        if (Buffer.isBuffer(voiceBuffer) && voiceBuffer.length > 0) result.voiceBuffer = voiceBuffer;
+        return result;
     }
 
     async _appendHistory(chatJid, role, message, waMessageId = null) {
@@ -557,9 +604,11 @@ class NikiOrchestrator {
             '- Jika user bertanya hal terkini atau fakta umum di luar data lokal (berita, beasiswa, harga, info event tanpa URL), panggil `web_search`. Jika user bertanya cuaca, suhu, UV index, atau potensi hujan untuk kota mana pun (misal "cuaca Semarang", "hujan di Bandung gak?"), WAJIB panggil `get_weather` dengan parameter `city` sesuai kota yang ditanya (atau kosongkan `city` untuk Karawang). Jika user mengirim URL tertentu untuk dibaca, panggil `fetch_webpage_info`.',
             '- Perintah utilitas bahasa natural: Jika user secara santai minta bikin stiker (dari gambar/video/audio yang dikirim atau di-reply, misal "nik tolong bikin ini jadi stiker", "bikin stiker tanpa suara", "jadiin stiker pack X | Y"), download TikTok/YouTube, generate gambar (`!imagine`), cek harga emas, kurs, jadwal bola, berita, wiki, atau menu, WAJIB langsung panggil tool `run_utility_command` dengan perintah `!` yang sesuai (`!s`, `!smute`, `!tt <url>`, `!ytmp3 <url>`, `!ytmp4 <url>`, `!imagine <prompt>`, `!hargaemas`, `!kurs ...`, `!jadwalbola ...`, `!berita ...`, `!wiki ...`). Karena hasil command sudah langsung dikirim bot ke chat, jika sukses balas sangat singkat (maksimal 1 kalimat lembut seperti "Udah aku bikinin yaa stikernya" atau "__SILENT__" jika command sudah mengirim teks lengkap).',
             '- Kemampuan belajar skill mandiri (Hermes-style): Jika user meminta kemampuan/workflow/perhitungan/API baru yang belum ada di tool bawaan atau Niki belum bisa melakukannya, cek dulu `Skill dinamis yang sudah dipelajari Niki` (panggil `read_skill` bila perlu detailnya). Jika belum ada, buat skill reusable baru lewat `upsert_skill` (sertakan `SKILL.md` + `handler_code` Node.js memakai `fetch`/`ctx.webSearch`/`ctx.webReader`), lalu langsung jalankan tool `skill_<slug>` yang otomatis aktif di putaran berikutnya.',
-            '- Kemampuan perbaikan/upgrade kode inti (Self-Patcher ber-gate): Jika user melaporkan bug internal Niki atau meminta Niki meng-upgrade kode sumbernya sendiri di server, wajib cek kode dulu pakai `inspect_codebase`, siapkan dan verifikasi patch otomatis lewat `request_core_patch` (atau `request_npm_install` jika butuh package npm baru), lalu minta user membalas "iya" untuk menerapkan patch & restart bot. Jika setelah dipasang ada kendala, gunakan `list_patch_backups` dan `request_rollback_patch`.',
+            this.selfUpgradeService ? '- Kemampuan perbaikan/upgrade kode inti (Self-Patcher ber-gate): Jika user melaporkan bug internal Niki atau meminta Niki meng-upgrade kode sumbernya sendiri di server, wajib cek kode dulu pakai `inspect_codebase`, siapkan dan verifikasi patch otomatis lewat `request_core_patch` (atau `request_npm_install` jika butuh package npm baru), lalu minta user membalas "iya" untuk menerapkan patch & restart bot. Jika setelah dipasang ada kendala, gunakan `list_patch_backups` dan `request_rollback_patch`.' : '',
             '- Manajemen akses tamu/partner: Jika user (owner) meminta memberi akses ke pacar/teman (misal "kasih akses ke pacarku 08xxx", "tambahin nomor ...", "biarin dia bisa chat kamu"), mencabut akses, atau melihat daftar yang punya akses, JANGAN menolak dengan alasan privasi — langsung panggil tool `grant_user_access`, `revoke_user_access`, atau `list_authorized_users`. Jika nomor WA belum disebutkan, tanyakan nomor WA dan nama panggilannya secara santai.',
             '- Pemantau pasif WA utama: Jika user menanyakan chat penting/tugas yang masuk di WA utamanya, ingin menyimpan tangkapan WA utama menjadi tugas/pengingat/catatan, atau mengatur grup/kontak yang dipantau/diabaikan, gunakan `list_inbox_captures`, `save_inbox_capture`, atau `configure_primary_watcher`.',
+            '- Onboarding jadwal KRS: Jika user mengirim foto/PDF KRS atau teks berisi daftar beberapa mata kuliah sekaligus lalu minta dimasukin jadi jadwal, ekstrak semua mata kuliah dan jadwalnya lalu panggil `batch_add_courses` sekaligus.',
+            '- Timer Fokus / Pomodoro, Rekap Visual, Kalender & Voice Note: Gunakan `focus_timer` saat user minta timer belajar/fokus/Pomodoro; `get_weekly_visual_recap` saat user minta kartu/gambar rekap mingguan; `sync_google_calendar` saat user minta sinkron/ekspor jadwal tugas atau agenda ke Google Calendar; dan panggil `reply_with_voice` dengan `enabled: true` jika user minta dijawab pakai suara/voice note/VN.',
             '- User sering meneruskan (forward), meng-quote, atau meng-copy pernyataan/chat dari orang lain (dosen, teman, pengumuman), link web, PDF, atau gambar untuk minta dijelaskan ("ini tuh apa", "maksudnya gimana", "coba dipelajari/didiskusikan"). Bantu baca, jelaskan intinya, maksud pengirimnya, poin penting, serta langkah/deadline yang relevan kalau ada.',
             '- JANGAN berasumsi file PDF, gambar, atau link yang dikirim user adalah "jadwal matkul" atau "salah kirim" kecuali isinya memang jadwal kuliah atau user sendiri yang meminta input jadwal.',
             '- Kalau ada URL (http/https) di pesan user dan user minta dipelajari/dijelaskan, panggil tool `fetch_webpage_info` terlebih dulu. Kalau halaman gagal diakses atau kosong (butuh login / JS-only), sampaikan dengan lembut dan tawarkan bantu jelaskan kalau user kirim teks atau screenshot-nya.',
@@ -723,7 +772,17 @@ class NikiOrchestrator {
         };
     }
 
-    async _executeToolCall(fc, { chatJid, media, attachments, now, runUtilityCommand = null, senderRole = 'owner', guestProfile = null }) {
+    async _executeToolCall(fc, {
+        chatJid,
+        media,
+        attachments,
+        imageAttachments = [],
+        voiceState = { requested: false, style: '' },
+        now,
+        runUtilityCommand = null,
+        senderRole = 'owner',
+        guestProfile = null
+    }) {
         const name = fc.name;
         const args = fc.args || {};
 
@@ -1103,7 +1162,8 @@ class NikiOrchestrator {
                         city ? { city } : undefined
                     );
                 }
-                return await this.webSearcher(`prakiraan cuaca ${city || 'Karawang'} hari ini`, {
+                const fallbackCity = city || this.weatherService?.city || process.env.WEATHER_CITY || 'Karawang';
+                return await this.webSearcher(`prakiraan cuaca ${fallbackCity} hari ini`, {
                     geminiClient: this.geminiClient
                 });
             }
@@ -1282,6 +1342,111 @@ class NikiOrchestrator {
                     action: args.action || 'status',
                     chat_name: args.chat_name || ''
                 });
+            }
+            case 'batch_add_courses': {
+                if (!this.courseService?.batchImportCourses) {
+                    return { error: 'CourseService.batchImportCourses tidak tersedia.' };
+                }
+                return await this.courseService.batchImportCourses(args.courses || []);
+            }
+            case 'focus_timer': {
+                if (!this.focusTimerService) {
+                    return { error: 'FocusTimerService tidak tersedia.' };
+                }
+                const action = args.action || 'status';
+                if (action === 'start') {
+                    return this.focusTimerService.startFocus({
+                        chatJid,
+                        minutes: args.minutes || 25,
+                        label: args.label || 'Sesi Fokus',
+                        breakMinutes: args.break_minutes || 5
+                    });
+                }
+                if (action === 'break') {
+                    return this.focusTimerService.startBreak({
+                        chatJid,
+                        minutes: args.minutes || 5
+                    });
+                }
+                if (action === 'stop') {
+                    return this.focusTimerService.stopFocus(chatJid);
+                }
+                return this.focusTimerService.getStatus(chatJid);
+            }
+            case 'get_weekly_visual_recap': {
+                if (!this.weeklyRecapService?.generateRecapImage) {
+                    return { error: 'WeeklyRecapImageService tidak tersedia.' };
+                }
+                const recap = await this.weeklyRecapService.generateRecapImage(now);
+                if (Buffer.isBuffer(recap?.pngBuffer)) {
+                    imageAttachments.push({
+                        buffer: recap.pngBuffer,
+                        caption: recap.caption || 'Rekap Mingguan Niki Assistant'
+                    });
+                }
+                return {
+                    ok: true,
+                    stats: recap.stats,
+                    caption: recap.caption,
+                    imageAttached: Boolean(Buffer.isBuffer(recap?.pngBuffer))
+                };
+            }
+            case 'sync_google_calendar': {
+                if (!this.googleCalendarService?.syncEvents) {
+                    return { error: 'GoogleCalendarService tidak tersedia.' };
+                }
+                const daysAhead = Number.isFinite(Number(args.days_ahead)) ? Number(args.days_ahead) : 14;
+                const cutoffDate = new Date(now.getTime() + daysAhead * 24 * 60 * 60 * 1000);
+                const openTasks = this.taskService?.listOpenTasks
+                    ? await this.taskService.listOpenTasks({ includeCompleted: false }).catch(() => [])
+                    : [];
+                const filteredTasks = openTasks.filter((t) => {
+                    if (!t.deadline_at) return false;
+                    const dt = this.timeUtil.parseDateTimeWib(t.deadline_at);
+                    return dt && dt.getTime() <= cutoffDate.getTime();
+                });
+                let upcomingReminders = [];
+                if (this.reminderService?.listUpcomingPending) {
+                    upcomingReminders = await this.reminderService.listUpcomingPending(now, daysAhead).catch(() => []);
+                } else if (this.reminderService?.reminderRepo?.listPending) {
+                    upcomingReminders = await this.reminderService.reminderRepo.listPending(cutoffDate).catch(() => []);
+                }
+                const customEvents = Array.isArray(args.custom_events)
+                    ? args.custom_events.map(ev => ({
+                        title: ev.title,
+                        start_at: ev.start_at || ev.start,
+                        end_at: ev.end_at || ev.end,
+                        description: [ev.description, ev.location ? `Lokasi: ${ev.location}` : ''].filter(Boolean).join(' | ')
+                    }))
+                    : [];
+                const events = this.googleCalendarService.normalizeEvents({
+                    tasks: filteredTasks,
+                    reminders: upcomingReminders,
+                    customEvents
+                });
+                const syncRes = await this.googleCalendarService.syncEvents(events, {
+                    forceIcs: Boolean(args.export_ics)
+                });
+                if (Buffer.isBuffer(syncRes?.icsBuffer)) {
+                    attachments.push({
+                        buffer: syncRes.icsBuffer,
+                        mimetype: 'text/calendar',
+                        fileName: syncRes.fileName || 'niki-schedule.ics'
+                    });
+                }
+                return {
+                    ok: syncRes.ok,
+                    mode: syncRes.mode,
+                    syncedCount: syncRes.syncedCount,
+                    icsAttached: Boolean(Buffer.isBuffer(syncRes?.icsBuffer)),
+                    message: syncRes.message || null,
+                    events: syncRes.events || null
+                };
+            }
+            case 'reply_with_voice': {
+                voiceState.requested = args.enabled !== false;
+                voiceState.style = args.style ? String(args.style).trim() : '';
+                return { ok: true, voiceEnabled: voiceState.requested, style: voiceState.style || null };
             }
             default: {
                 if (name.startsWith('skill_') && this.skillManagerService?.executeSkillTool) {

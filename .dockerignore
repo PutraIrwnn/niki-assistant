@@ -1,0 +1,14 @@
+node_modules
+.git
+.env
+.env.*
+!.env.example
+auth_info_baileys
+auth_info_primary
+storage
+logs
+tmp
+temp
+*.log
+.agent
+.superpowers

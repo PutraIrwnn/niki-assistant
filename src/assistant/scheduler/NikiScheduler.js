@@ -35,6 +35,7 @@ class NikiScheduler {
         attendanceService = null,
         materialVaultService = null,
         weatherService = null,
+        weeklyRecapService = null,
         timeUtil = defaultTimeUtil,
         intervalMs = 60 * 1000
     } = {}) {
@@ -48,6 +49,7 @@ class NikiScheduler {
         this.attendanceService = attendanceService;
         this.materialVaultService = materialVaultService;
         this.weatherService = weatherService;
+        this.weeklyRecapService = weeklyRecapService;
         this.timeUtil = timeUtil;
         this.intervalMs = intervalMs;
 
@@ -129,7 +131,20 @@ class NikiScheduler {
                 if (!text) continue;
 
                 try {
-                    const res = await this.sock.sendMessage(this.ownerJid, { text });
+                    let res = null;
+                    if (reminder.type === 'weekly_recap' && typeof this.weeklyRecapService?.generateRecapImage === 'function') {
+                        try {
+                            const { pngBuffer } = await this.weeklyRecapService.generateRecapImage(nowDate);
+                            if (Buffer.isBuffer(pngBuffer)) {
+                                res = await this.sock.sendMessage(this.ownerJid, { image: pngBuffer, caption: text });
+                            }
+                        } catch {
+                            res = null;
+                        }
+                    }
+                    if (!res) {
+                        res = await this.sock.sendMessage(this.ownerJid, { text });
+                    }
                     const waMessageId = res?.key?.id || null;
                     if (typeof this.reminderRepo.markSent === 'function') {
                         await this.reminderRepo.markSent(reminder.id, waMessageId);

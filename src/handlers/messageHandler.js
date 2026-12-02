@@ -295,8 +295,29 @@ async function handleMessage(sock, msg) {
             });
             if (reply) {
                 const cleanReplyText = reply.text ? String(reply.text).trim() : '';
-                if (cleanReplyText && cleanReplyText !== '__SILENT__') {
+                if (Buffer.isBuffer(reply.voiceBuffer) && reply.voiceBuffer.length > 0 && cleanReplyText !== '__SILENT__') {
+                    try {
+                        await sock.sendMessage(chatJid, {
+                            audio: reply.voiceBuffer,
+                            mimetype: 'audio/ogg; codecs=opus',
+                            ptt: true
+                        }, { quoted: msg });
+                    } catch {
+                        if (cleanReplyText) {
+                            await sock.sendMessage(chatJid, { text: cleanReplyText }, { quoted: msg });
+                        }
+                    }
+                } else if (cleanReplyText && cleanReplyText !== '__SILENT__') {
                     await sock.sendMessage(chatJid, { text: cleanReplyText }, { quoted: msg });
+                }
+                if (Array.isArray(reply.imageAttachments)) {
+                    for (const img of reply.imageAttachments) {
+                        if (!img || !img.buffer) continue;
+                        await sock.sendMessage(chatJid, {
+                            image: img.buffer,
+                            caption: img.caption || ''
+                        }, { quoted: msg });
+                    }
                 }
                 if (Array.isArray(reply.attachments)) {
                     for (const att of reply.attachments) {
@@ -350,6 +371,7 @@ module.exports = {
     handleMessage,
     totalCommands: commands.length,
     setNikiAssistant,
+    getNikiAssistant: () => nikiAssistant,
     extractMessageText,
     extractNikiContext
 };

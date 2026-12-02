@@ -6,7 +6,7 @@ module.exports = {
     aliases: ['!cuaca'],
     async execute(sock, msg, chatJid, messageText) {
         const city = messageText.slice(7).trim();
-        if (!city) return await sock.sendMessage(chatJid, { text: '⚠️ Masukkan nama kota! Contoh: !cuaca karawang' }, { quoted: msg });
+        if (!city) return await sock.sendMessage(chatJid, { text: '⚠️ Masukkan nama kota! Contoh: !cuaca jakarta' }, { quoted: msg });
         
         try {
             const weatherInfo = await getWeather(city);

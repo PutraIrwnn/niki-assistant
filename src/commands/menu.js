@@ -27,7 +27,9 @@ Chat langsung (DM owner tanpa tanda !) untuk ngobrol dengan Niki: jadwal kuliah,
 • \`!kurs [Mata Uang]\` — contoh \`!kurs USD\`
 • \`!jadwalbola\` — jadwal & hasil bola
 
-*Sistem*
+*Asisten & Sistem*
+• \`!rekap\` — kartu rekap mingguan (PNG)
+• \`!status\` — cek kesehatan sistem, RAM & MySQL
 • \`!info\`
 • \`!ping\``;
 

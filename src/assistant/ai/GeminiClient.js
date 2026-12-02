@@ -78,7 +78,9 @@ class GeminiClient {
         this.models = Array.isArray(options.models) && options.models.length > 0
             ? options.models
             : (envModels.length > 0 ? envModels : DEFAULT_MODELS);
+        this.apiKey = apiKey;
         this.ai = options.aiClient || new GoogleGenAI({ apiKey });
+        this.fetchImpl = options.fetchImpl || globalThis.fetch;
         this.sleep = options.sleep || ((ms) => new Promise(resolve => setTimeout(resolve, ms)));
         this.maxTransientRetries = options.maxTransientRetries !== undefined ? options.maxTransientRetries : 1;
         this.baseBackoffMs = options.baseBackoffMs !== undefined ? options.baseBackoffMs : 250;
@@ -312,6 +314,102 @@ class GeminiClient {
         return {
             summary: extractText(response),
             sources
+        };
+    }
+
+    /**
+     * Synthesizes spoken audio (WAV buffer) from text using Gemini 3.8 TTS via Interactions API (v1beta).
+     * @param {string} text
+     * @param {Object} [options]
+     * @returns {Promise<{ audioBuffer: Buffer, mimeType: string }>}
+     */
+    async synthesizeSpeech(text, {
+        voiceName = process.env.GEMINI_TTS_VOICE || 'Kore',
+        style = 'soft-spoken, warm, gentle and friendly Indonesian female personal assistant',
+        model = process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-tts',
+        timeoutMs = DEFAULT_MEDIA_TIMEOUT_MS
+    } = {}) {
+        const cleanText = String(text || '').trim();
+        if (!cleanText) {
+            throw new Error('Teks untuk TTS tidak boleh kosong.');
+        }
+
+        const payload = {
+            model,
+            input: [{
+                type: 'user_input',
+                content: [{
+                    type: 'text',
+                    text: cleanText.slice(0, 1500),
+                    annotations: [{
+                        type: 'speech_metadata',
+                        style
+                    }]
+                }]
+            }],
+            response_format: { type: 'audio' },
+            generation_config: {
+                speech_config: [{ voice: voiceName }]
+            }
+        };
+
+        let result = null;
+        if (this.ai?.interactions && typeof this.ai.interactions.create === 'function' && this.ai.__isMockInteractions) {
+            result = await this.ai.interactions.create(payload);
+        } else {
+            if (!this.apiKey) {
+                throw new Error('GEMINI_API_KEY belum dikonfigurasi untuk TTS.');
+            }
+            if (typeof this.fetchImpl !== 'function') {
+                throw new Error('Fetch tidak tersedia untuk Gemini TTS.');
+            }
+            const res = await this.fetchImpl('https://generativelanguage.googleapis.com/v1beta/interactions', {
+                method: 'POST',
+                headers: {
+                    'x-goog-api-key': this.apiKey,
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify(payload),
+                signal: AbortSignal.timeout(timeoutMs)
+            });
+            if (!res.ok) {
+                const errText = await res.text().catch(() => '');
+                throw new Error(`Gemini TTS HTTP ${res.status}: ${errText.slice(0, 200)}`);
+            }
+            result = await res.json();
+        }
+
+        let b64 = result?.output_audio?.data || null;
+        let mimeType = result?.output_audio?.mime_type || 'audio/wav';
+
+        const extractAudioFromList = (list) => {
+            if (!Array.isArray(list)) return null;
+            for (let i = list.length - 1; i >= 0; i--) {
+                const item = list[i];
+                if (item?.type === 'audio' && item?.data) return item;
+                if (Array.isArray(item?.content)) {
+                    const nested = [...item.content].reverse().find(c => c?.type === 'audio' && c?.data);
+                    if (nested) return nested;
+                }
+            }
+            return null;
+        };
+
+        if (!b64) {
+            const audioBlock = extractAudioFromList(result?.outputs) || extractAudioFromList(result?.steps);
+            if (audioBlock) {
+                b64 = audioBlock.data;
+                mimeType = audioBlock.mime_type || mimeType;
+            }
+        }
+
+        if (!b64) {
+            throw new Error('Gemini TTS tidak mengembalikan data audio.');
+        }
+
+        return {
+            audioBuffer: Buffer.from(b64, 'base64'),
+            mimeType
         };
     }
 }
