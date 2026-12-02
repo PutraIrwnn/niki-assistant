@@ -461,3 +461,108 @@ test('PrimaryInboxMonitor logs notifications to historyRepo and orchestrator inj
         await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
 });
+
+test('NikiOrchestrator confirms save_inbox_item on elongated "iyaa simpen..." without calling Gemini, and delegates "iya ubah..." to Gemini', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'niki-inbox-iyaa-'));
+    try {
+        const filePath = path.join(tmpDir, 'primary_inbox.json');
+        let pendingRow = null;
+        const pendingRepo = {
+            async create(data) {
+                pendingRow = { id: 101, status: 'pending', ...data };
+                return pendingRow;
+            },
+            async findActive() {
+                return pendingRow && pendingRow.status === 'pending' ? pendingRow : null;
+            },
+            async resolve(id, status) {
+                if (pendingRow && pendingRow.id === id) {
+                    pendingRow.status = status;
+                }
+                return pendingRow;
+            }
+        };
+        const createdReminders = [];
+        const reminderService = {
+            async listUpcomingPending() { return []; },
+            async createPersonalReminder(input) {
+                createdReminders.push(input);
+                return { id: 1, ...input };
+            }
+        };
+
+        let geminiCalls = 0;
+        const monitor = new PrimaryInboxMonitorService({
+            filePath,
+            geminiClient: {
+                async generateTurn() {
+                    return {
+                        text: JSON.stringify({
+                            is_actionable: true,
+                            kind: 'reminder',
+                            title: 'Rapat Div Acara di Lab',
+                            deadline_at: '2026-12-03 10:40',
+                            remind_at: null,
+                            summary: 'Rapat besok jam 10.40 di lab'
+                        })
+                    };
+                }
+            },
+            pendingRepo,
+            reminderService,
+            ownerJid: '628123456789@s.whatsapp.net'
+        });
+
+        await monitor.handlePrimaryMessage({
+            waMessageId: 'PRIMARY_LAB_1',
+            chatJid: '12036302@g.us',
+            chatName: 'Div Acara',
+            senderName: 'muhammad sam',
+            isGroup: true,
+            text: 'besok jam 10.40 yaa di lab'
+        });
+
+        const orch = new NikiOrchestrator({
+            geminiClient: {
+                async generateTurn() {
+                    geminiCalls++;
+                    return { text: 'Oke, diubah ya.', functionCalls: [] };
+                }
+            },
+            pendingRepo,
+            historyRepo: { async listRecent() { return []; }, async append() {} },
+            courseService: { async getEffectiveScheduleForDate() { return []; } },
+            taskService: { async getUpcomingTasks() { return []; } },
+            noteService: {},
+            attendanceService: {},
+            materialVaultService: {},
+            reminderService,
+            primaryInboxMonitor: monitor
+        });
+
+        const confirmReply = await orch.handleUserTurn({
+            chatJid: '628123456789@s.whatsapp.net',
+            text: 'iyaa simpen ke agenda aku buat besok yaa'
+        });
+        assert.match(confirmReply.text, /Rapat Div Acara di Lab/);
+        assert.equal(geminiCalls, 0);
+        assert.equal(createdReminders.length, 1);
+        assert.equal(pendingRow.status, 'confirmed');
+
+        // Edit modifier after affirmative should fall through to Gemini instead of blind confirm
+        await pendingRepo.create({
+            chat_jid: '628123456789@s.whatsapp.net',
+            action_type: 'save_inbox_item',
+            payload: { capture_id: 'dummy' },
+            summary: 'dummy'
+        });
+        const editReply = await orch.handleUserTurn({
+            chatJid: '628123456789@s.whatsapp.net',
+            text: 'iya tapi ubah jamnya ke 11'
+        });
+        assert.equal(geminiCalls, 1);
+        assert.match(editReply.text, /diubah/i);
+    } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+});

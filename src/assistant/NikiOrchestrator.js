@@ -12,8 +12,9 @@ const { readWebpageSummary } = require('./utils/webReader');
 const { performWebSearch } = require('./utils/webSearch');
 const { audioBufferToOpusPtt } = require('./utils/ttsAudio');
 
-const AFFIRMATIVE_RE = /^(ya|iya|gas|lanjut|lanjutkan|oke|ok|bener|betul|setuju|sip|siap|yoi|yap|yup|boleh|acc|eksekusi|pasang|hapus aja|ubah aja)\b/i;
+const AFFIRMATIVE_RE = /^(ya+|i+ya+|gas+|lanjut+|lanjutkan|oke+|ok+|bener+|betul+|setuju+|sip+|siap+|yoi+|yap+|yup+|boleh+|acc+|eksekusi|pasang|hapus aja|ubah aja)\b/i;
 const AFFIRMATIVE_NEGATION_RE = /\b(gak\s+jadi|ga\s+jadi|nggak\s+jadi|enggak\s+jadi|tidak\s+jadi|batal|cancel|jangan)\b/i;
+const AFFIRMATIVE_EDIT_RE = /\b(ubah(?!\s+aja\b)|ganti(?!\s+aja\b)|revisi|pindah|ralat|tapi|kecuali|bukan)\b/i;
 const SUMMARY_INTENT_RE = /(rangkum|ringkas|baca|isi|jelasin|summarize|summary)/i;
 const FOLLOWUP_MEDIA_RE = /(file|pdf|dokumen|surat|gambar|foto|screenshot|\bss\b|lampiran|materi|isi|rangkum|ringkas|baca|jelasin|jelaskan|pelajari|diskusi|maksud|artinya|apaan|apa\s+itu|apa\s+tuh|itu\s+apa|ini\s+apa|tadi|barusan|di\s+atas|simpan|simpen|vault|catat|deadline)/i;
 const EXPLICIT_MEDIA_REF_RE = /\b(file|pdf|dokumen|surat|lampiran|gambar|foto|screenshot)\b/i;
@@ -217,7 +218,7 @@ class NikiOrchestrator {
         let cancelledPendingAction = null;
 
         if (activePending) {
-            if (AFFIRMATIVE_RE.test(userText) && !AFFIRMATIVE_NEGATION_RE.test(userText)) {
+            if (AFFIRMATIVE_RE.test(userText) && !AFFIRMATIVE_NEGATION_RE.test(userText) && !AFFIRMATIVE_EDIT_RE.test(userText)) {
                 await this._appendHistory(chatJid, 'user', userText || '[konfirmasi]', waMessageId);
                 let resultText;
                 try {

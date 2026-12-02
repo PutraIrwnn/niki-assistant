@@ -332,6 +332,15 @@ async function handleMessage(sock, msg) {
             }
         } catch (err) {
             console.error('Error in Niki Assistant handler:', err);
+            if (typeof sock?.sendMessage === 'function') {
+                const errText = `${err?.status || ''} ${err?.message || ''}`;
+                const isBusy = err?.status === 503 || err?.status === 429 ||
+                    /\b(503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|timed out|timeout|fetch failed)\b/i.test(errText);
+                const fallbackReply = isBusy
+                    ? 'Maaf ya, server AI lagi agak penuh atau sibuk sebentar. Coba kirim ulang pesan kamu beberapa saat lagi ya.'
+                    : 'Maaf ya, tadi ada kendala teknis pas memproses pesan kamu. Coba kirim ulang sebentar lagi ya.';
+                await sock.sendMessage(chatJid, { text: fallbackReply }, { quoted: msg }).catch(() => {});
+            }
         } finally {
             if (typeof sock?.sendPresenceUpdate === 'function') {
                 await sock.sendPresenceUpdate('paused', chatJid).catch(() => {});

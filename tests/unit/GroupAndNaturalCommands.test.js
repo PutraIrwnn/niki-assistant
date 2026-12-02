@@ -131,3 +131,37 @@ test('messageHandler lets owner talk to Niki in groups when triggered, ignores n
         else process.env.OWNER_JID = prevOwner;
     }
 });
+
+test('messageHandler sends fallback reply when Niki Assistant throws 503 error', async () => {
+    const prevOwner = process.env.OWNER_JID;
+    process.env.OWNER_JID = '628123456789';
+
+    const sent = [];
+    const sock = {
+        async sendMessage(jid, content) {
+            sent.push({ jid, content });
+        },
+        async sendPresenceUpdate() {}
+    };
+
+    setNikiAssistant({
+        async handleIncoming() {
+            const err = new Error('This model is currently experiencing high demand');
+            err.status = 503;
+            throw err;
+        }
+    });
+
+    try {
+        await handleMessage(sock, {
+            key: { remoteJid: '628123456789@s.whatsapp.net', id: 'ERR1', fromMe: false },
+            message: { conversation: 'halo nik' }
+        });
+        assert.equal(sent.length, 1);
+        assert.match(sent[0].content.text, /server AI lagi agak penuh/i);
+    } finally {
+        setNikiAssistant(null);
+        if (prevOwner === undefined) delete process.env.OWNER_JID;
+        else process.env.OWNER_JID = prevOwner;
+    }
+});
